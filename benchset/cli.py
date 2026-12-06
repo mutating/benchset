@@ -19,11 +19,13 @@ from benchset.models import (
     BENCHMARKS,
     DEFAULT_MEASUREMENT_SECONDS,
     DEFAULT_WARMUP_SECONDS,
+    MEMORY_BENCHMARKS,
     AggregatedScores,
     BenchmarkResult,
     Progress,
     SuiteResult,
     __version__,
+    _score_metadata,
 )
 
 
@@ -59,10 +61,11 @@ def _settings(argv: List[str]) -> Tuple[Settings, argparse.ArgumentParser]:
     source = _Arguments(named_arguments=[])
     source.parser = _Parser(
         prog='benchset', argument_default=argparse.SUPPRESS,
-        description='Sustained scalar CPU throughput and speed relative to Raspberry Pi 5.',
+        description='Sustained CPU and memory performance relative to Raspberry Pi 5.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             'Higher iterations/s is faster. Pi equivalent: 0.5 = half the Pi speed; 2 = twice.\n'
+            'Higher GB/s and lower ns/access are faster in the memory benchmarks.\n'
             'With no options, runs single_core then multi_core (about 6 minutes total).\n'
             'Ctrl+C cancels the run.\n'
             'Exit codes: 0 success, 1 failed, 2 invalid arguments, 130 cancelled.\n\n'
@@ -75,7 +78,7 @@ def _settings(argv: List[str]) -> Tuple[Settings, argparse.ArgumentParser]:
     # argparse's default misses scientific/trailing-dot negatives. Recognize
     # numeric-looking values here; _seconds and range checks still validate them.
     source.parser._negative_number_matcher = re.compile(r'^-(?:\d|\.\d|inf(?:inity)?$|nan$)', re.IGNORECASE)
-    source.parser.add_argument('--bench', choices=('all', *BENCHMARKS),
+    source.parser.add_argument('--bench', choices=('all', *BENCHMARKS, *MEMORY_BENCHMARKS),
                                help='Benchmark to run (default: all).')
     source.parser.add_argument('--warmup', type=_seconds, metavar='SECONDS',
                                help=f'Warmup excluded from the score (default: {DEFAULT_WARMUP_SECONDS:g}; zero allowed).')
@@ -282,7 +285,9 @@ def _main(argv: Optional[List[str]]) -> int:  # noqa: PLR0915 — Keep signal/wo
                                     measurement_seconds=config.duration, on_progress=progress)
                 publish(result)
         except Exception as error:  # noqa: BLE001 — Bring background errors to the console.
-            publish(BenchmarkResult(benchmark=config.bench if config.bench != 'all' else BENCHMARKS[0], reason=str(error)))
+            benchmark = BENCHMARKS[0] if config.bench == 'all' else config.bench
+            unit, reference_run = _score_metadata(benchmark)
+            publish(BenchmarkResult(benchmark, reason=str(error), unit=unit, reference_run=reference_run))
         finally:
             done.set()
 

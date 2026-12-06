@@ -338,6 +338,78 @@ unsafe fn assert_reference_views(machine: *const CReferenceMachine, run: *const 
     assert_ne!(run.result_count, copied_run.result_count);
 }
 
+#[test]
+fn memory_scores_and_reference_series_are_available_through_the_existing_result_layout() {
+    let _serial = crate::tests::TEST_LOCK.lock().unwrap();
+    unsafe {
+        unchanged::<CReferenceRun>(|out| {
+            benchset_reference_run_for(0, out, size::<CReferenceRun>())
+        });
+        unchanged::<CReferenceBenchmarkResult>(|out| {
+            benchset_reference_result_for(0, 0, out, size::<CReferenceBenchmarkResult>())
+        });
+        for (index, benchmark) in crate::MEMORY_BENCHMARKS.into_iter().enumerate() {
+            let id = benchmark as u32;
+            let mut run = MaybeUninit::<CReferenceRun>::uninit();
+            assert_eq!(
+                benchset_reference_run_for(id, run.as_mut_ptr(), size::<CReferenceRun>()),
+                1
+            );
+            let run = run.assume_init();
+            assert_eq!(
+                run.started_at_unix_seconds,
+                PI_MEMORY_REFERENCE_RUN.started_at_unix_seconds
+            );
+            assert_eq!(run.result_count, 2);
+
+            let mut calibration = MaybeUninit::<CReferenceBenchmarkResult>::uninit();
+            assert_eq!(
+                benchset_reference_result_for(
+                    id,
+                    index as u64,
+                    calibration.as_mut_ptr(),
+                    size::<CReferenceBenchmarkResult>()
+                ),
+                1
+            );
+            let calibration = calibration.assume_init();
+            assert_eq!(
+                CStr::from_ptr(calibration.benchmark).to_str().unwrap(),
+                benchmark.name()
+            );
+            assert_eq!(calibration.score, benchmark.reference_score());
+
+            let mut config = config();
+            config.benchmark = id;
+            config.measurement_seconds = 0.2;
+            let handle = Owned::new();
+            assert_eq!(
+                benchset_run(handle.0, &config, None, ptr::null_mut()),
+                Status::Completed as u32
+            );
+            let result = v3(handle.0);
+            drop(handle);
+            assert_eq!(
+                (*result.reference_run).started_at_unix_seconds,
+                run.started_at_unix_seconds
+            );
+            let raw = result.base.base;
+            assert_eq!(raw.benchmark, id);
+            assert!(raw.iterations > 0);
+            let rate = raw.iterations as f64 / raw.elapsed_seconds;
+            if benchmark == Benchmark::MemoryBandwidth {
+                assert_eq!(raw.score, rate * 393_216.0 / 1e9);
+                assert_eq!(result.base.pi_equivalent, raw.score / calibration.score);
+            } else {
+                assert_eq!(raw.workers, 1);
+                assert_eq!(raw.score, 1e9 / (rate * 1024.0));
+                assert_eq!(result.base.pi_equivalent, calibration.score / raw.score);
+            }
+            assert_eq!(result.base.has_pi_equivalent, 1);
+        }
+    }
+}
+
 fn assert_same_legacy(a: &CResult, b: &CResult) {
     macro_rules! same {
         ($($field:ident),+ $(,)?) => {

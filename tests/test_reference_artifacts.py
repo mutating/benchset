@@ -344,6 +344,40 @@ fn main() {
     assert_eq!(results[0].status, Status::Failed);
     assert!(full_pi.is_none());
     assert!(benchset::SuiteResult::new(results).aggregated_scores.pi_equivalent.is_none());
+
+    let memory = &benchset::PI_MEMORY_REFERENCE_RUN;
+    let workloads = benchset::MEMORY_BENCHMARKS;
+    assert_eq!(workloads.map(|benchmark| benchmark.name()), ["memory_bandwidth", "memory_latency"]);
+    assert_eq!(workloads.map(|benchmark| benchmark.unit()), ["GB/s", "ns/access"]);
+    assert_eq!(memory.results.len(), workloads.len());
+    let mut memory_results = Vec::new();
+    for (benchmark, entry) in workloads.into_iter().zip(memory.results) {
+        assert_eq!(benchmark.name(), entry.benchmark);
+        assert_eq!(benchmark.reference_score(), entry.score);
+        assert!(std::ptr::eq(benchmark.reference_run(), memory));
+        let result = run(benchmark, Options { warmup: Duration::ZERO, measurement: Duration::from_millis(250) },
+                         &Cancellation::default(), inspect_progress);
+        assert_eq!(result.status, Status::Completed, "{}", result.reason);
+        assert_eq!(result.benchmark, benchmark);
+        assert!(std::ptr::eq(result.reference_run, memory));
+        assert!(std::ptr::eq(result.reference_machine, machine));
+        let rate = result.iterations as f64 / result.elapsed_seconds;
+        let score = result.score.unwrap();
+        if benchmark == Benchmark::MemoryBandwidth {
+            assert_eq!(score, rate * 393_216.0 / 1e9);
+            assert_eq!(result.pi_equivalent, Some(score / entry.score));
+        } else {
+            assert_eq!(result.workers, 1);
+            assert_eq!(score, 1e9 / (rate * 1024.0));
+            assert_eq!(result.pi_equivalent, Some(entry.score / score));
+        }
+        assert!(result.iterations > 0);
+        assert_eq!(result.samples.iter().map(|sample| sample.iterations).sum::<u64>(), result.iterations);
+        for sample in &result.samples { inspect_sample(sample); }
+        memory_results.push(result);
+    }
+    assert!(benchset::SuiteResult::new(memory_results).aggregated_scores.pi_equivalent.is_none());
+    println!("Public Rust memory consumer verified");
 '''
     assert example.count('fn main() {') == 1
     diagnostics = '''
@@ -361,6 +395,7 @@ fn main() {
     client = client.replace('    drop(result);', diagnostics + '    drop(result);')
     (consumer / 'src/main.rs').write_text(client, encoding='utf-8')
     output = execute([cargo, 'run', '--offline', '--quiet'], consumer, environment)
+    assert 'Public Rust memory consumer verified' in output
     assert 'Reference: Raspberry Pi 5 Model B Rev 1.0' in output
     if 'status: Completed,' in output:
         assert 'pi_equivalent: Some(' in output
@@ -461,6 +496,21 @@ def installed_cli_results() -> Tuple[benchset.BenchmarkResult, ...]:
         elapsed_seconds=0.05, workers=1, iterations=100, checksum=7,
         samples=(Sample(0.05, 0.05, 100, 2000),),
     ) for reference in PI_REFERENCE_RUN.results)
+
+
+@pytest.mark.parametrize(('benchmark', 'unit'), [
+    ('memory_bandwidth', 'GB/s'), ('memory_latency', 'ns/access'),
+])
+def test_installed_cli_verifier_requires_selected_memory_benchmark_and_unit(
+    installed_cli_results: Tuple[benchset.BenchmarkResult, ...], benchmark: str, unit: str,
+) -> None:
+    result = replace(installed_cli_results[0], benchmark=benchmark, unit=unit)
+    output = render_installed_cli_result(result)
+    verify_cli(output, benchmark=benchmark)
+    with pytest.raises(RuntimeError, match='invalid result fields'):
+        verify_cli(render_installed_cli_result(replace(result, unit='iterations/s')), benchmark=benchmark)
+    with pytest.raises(RuntimeError, match='suite summary'):
+        verify_cli(output + 'Full Pi equivalent : 1 x pi\n', benchmark=benchmark)
 
 
 @pytest.mark.parametrize('control', ['\r', '\x1b'])
@@ -676,9 +726,13 @@ def test_installed_cli_verifier_requires_a_recognizable_nonempty_sample_table(
         verify_cli(render_installed_cli_result(first), prefix + 'Samples:\n' + '\n'.join(rows) + '\n', 1)
 
 
-@pytest.mark.parametrize('failure', ['no work', 'generic failure', 'nonzero work'])
-def test_installed_api_check_visits_both_workloads_and_accepts_only_exact_no_work(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+@pytest.mark.parametrize(('failure', 'target'), [
+    ('no work', None),
+    ('generic failure', 'single_core'), ('nonzero work', 'multi_core'),
+    ('generic failure', 'memory_bandwidth'), ('nonzero work', 'memory_latency'),
+])
+def test_installed_api_check_visits_all_workloads_and_accepts_only_exact_no_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, target: Optional[str],
 ) -> None:
     import ctypes  # noqa: PLC0415
 
@@ -690,20 +744,22 @@ def test_installed_api_check_visits_both_workloads_and_accepts_only_exact_no_wor
         if name == 'unknown':
             return benchset.BenchmarkResult(name, reason='unknown benchmark: unknown')
         calls.append(name)
-        reason = ('unexpected native failure' if failure == 'generic failure'
+        reason = ('unexpected native failure' if name == target and failure == 'generic failure'
                   else 'measurement window was too short to complete any work')
-        return benchset.BenchmarkResult(name, reason=reason, iterations=int(failure == 'nonzero work'))
+        return benchset.BenchmarkResult(name, reason=reason, iterations=int(name == target and failure == 'nonzero work'))
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(benchset, 'run', execute)
     # Also restore the temporary import guard if a consumer assertion fails.
     monkeypatch.setattr(ctypes, 'CDLL', ctypes.CDLL)
-    if failure == 'no work':
+    workloads = ['single_core', 'multi_core', 'memory_bandwidth', 'memory_latency']
+    if target is None:
         exec(INSTALLED_API_CHECK, {})
+        assert calls == workloads
     else:
         with pytest.raises(AssertionError):
             exec(INSTALLED_API_CHECK, {})
-    assert calls == ['single_core', 'multi_core']
+        assert calls == workloads[:max(2, workloads.index(target) + 1)]
 
 
 @pytest.fixture
@@ -792,7 +848,7 @@ def test_sdist_builds_an_installable_wheel_with_api_and_both_cli_entrypoints(
     assert (source / 'native/build.rs').is_file()
     assert (source / 'native/src/catalog.rs').is_file()
     assert (source / 'benchset/_metadata.json').is_file()
-    assert json.loads((source / 'native/reference-calibration.json').read_text(encoding='utf-8'))
+    calibration = json.loads((source / 'native/reference-calibration.json').read_text(encoding='utf-8'))
     wheels = tmp_path / 'wheels'
     # Build from the unpacked sdist, whose manifest may differ from the checkout.
     execute([sys.executable, '-m', 'build', '--wheel', '--outdir', str(wheels), str(source)],
@@ -802,7 +858,9 @@ def test_sdist_builds_an_installable_wheel_with_api_and_both_cli_entrypoints(
     with zipfile.ZipFile(wheel) as package:
         assert {'benchset/py.typed', 'benchset/reference.py', 'benchset/models.py',
                 'benchset/_metadata.py', 'benchset/_metadata.json'} <= set(package.namelist())
-        assert json.loads(package.read('benchset/_metadata.json'))['reference_machine']['cpu_cores'] == 4
+        metadata = json.loads(package.read('benchset/_metadata.json'))
+        assert metadata['reference_machine']['cpu_cores'] == 4
+        assert metadata['memory_reference_run'] == calibration['memory']['run']
     virtualenv = tmp_path / 'venv'
     venv.EnvBuilder(with_pip=True, symlinks=os.name != 'nt').create(virtualenv)
     python = virtualenv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
@@ -817,10 +875,14 @@ def test_sdist_builds_an_installable_wheel_with_api_and_both_cli_entrypoints(
     assert virtualenv.resolve() in Path(installed_path).resolve().parents
     for invocation in ([str(console)], [str(python), '-m', 'benchset']):
         assert execute([*invocation, '--version'], consumer, environment) == '9.8.7\n'
-        result = subprocess.run([*invocation, '--warmup', '0', '--duration', '0.05'],
-                                cwd=consumer, env=environment, capture_output=True,
-                                encoding='utf-8', check=False, timeout=300)
-        verify_cli(result.stdout, result.stderr, result.returncode)
+        for benchmark, duration in ((None, '0.05'), ('memory_bandwidth', '0.25'), ('memory_latency', '0.25')):
+            selection = [] if benchmark is None else ['--bench', benchmark]
+            result = subprocess.run([*invocation, *selection, '--warmup', '0', '--duration', duration],
+                                    cwd=consumer, env=environment, capture_output=True,
+                                    encoding='utf-8', check=False, timeout=300)
+            if benchmark is not None:
+                assert result.returncode == 0, result.stderr
+            verify_cli(result.stdout, result.stderr, result.returncode, float(duration), benchmark=benchmark)
     execute([str(python), '-m', 'pip', 'check'], consumer, environment)
 
 
@@ -974,9 +1036,12 @@ def test_unpacked_swift_package_public_consumer_and_both_xcframework_slices(  # 
         # auxiliary bitcode that an older Apple LLVM reader cannot parse.
         symbols = execute(['nm', '--no-llvm-bc', '-arch', architecture, '-gU', str(library)],
                           tmp_path, environment)
+        exported = {line.split()[-1] for line in symbols.splitlines() if line.split()}
         for name in ('benchset_reference_machine', 'benchset_reference_run',
-                     'benchset_reference_result', 'benchset_result_v2', 'benchset_result_v3'):
-            assert '_' + name in symbols, (architecture, name)
+                     'benchset_reference_result', 'benchset_result_v2', 'benchset_result_v3',
+                     'benchset_reference_run_for', 'benchset_reference_result_for',
+                     'benchset_benchmark_unit', 'benchset_benchmark_match_catalog'):
+            assert '_' + name in exported, (architecture, name)
     consumer = tmp_path / 'consumer-π'
     (consumer / 'Sources/Consumer').mkdir(parents=True)
     (consumer / 'Package.swift').write_text(
@@ -1052,9 +1117,10 @@ precondition(reference.startTemperatureC == 41.35 && reference.endTemperatureC =
 precondition(reference.warmupSeconds == 1248)
 let scores = Dictionary(uniqueKeysWithValues: reference.results.map { ($0.benchmark, $0.score) })
 precondition(scores == ["single_core": 47231.227029007096, "multi_core": 181953.17419139884])
-func expectMeasurementOutcome(_ result: BenchmarkResult, benchmarkName: String,
+func expectMeasurementOutcome(_ result: BenchmarkResult, unit: String, referenceScore: Double,
                               warmup: Double, measurement: Double) {
     precondition(result.workers >= 1 && result.elapsedSeconds >= 0)
+    precondition(result.unit == unit)
     precondition(result.warmupSeconds == warmup && result.measurementSeconds == measurement)
     precondition(result.samples.reduce(UInt64(0)) { $0 + $1.iterations } == result.iterations)
     for sample in result.samples {
@@ -1066,8 +1132,17 @@ func expectMeasurementOutcome(_ result: BenchmarkResult, benchmarkName: String,
     print("Diagnostics", result.checksum, result.samples.count)
     if result.success {
         precondition(result.score != nil && result.piEquivalent != nil)
-        precondition(result.score! > 0)
-        precondition(result.piEquivalent == result.score! / scores[benchmarkName]!)
+        let score = result.score!
+        let rate = Double(result.iterations) / result.elapsedSeconds
+        precondition(score > 0)
+        switch result.benchmark {
+        case .singleCore, .multiCore: precondition(score == rate)
+        case .memoryBandwidth: precondition(score == rate * 393_216 / 1e9)
+        case .memoryLatency:
+            precondition(result.workers == 1 && score == 1e9 / (rate * 1_024))
+        }
+        let ratio = result.benchmark == .memoryLatency ? referenceScore / score : score / referenceScore
+        precondition(result.piEquivalent == ratio)
     } else {
         precondition(result.status == 2)
         precondition(result.reason == "measurement window was too short to complete any work")
@@ -1075,7 +1150,7 @@ func expectMeasurementOutcome(_ result: BenchmarkResult, benchmarkName: String,
         precondition(result.score == nil && result.piEquivalent == nil)
     }
 }
-expectMeasurementOutcome(result, benchmarkName: "single_core", warmup: 0.1, measurement: 0.2)
+expectMeasurementOutcome(result, unit: "iterations/s", referenceScore: scores["single_core"]!, warmup: 0.1, measurement: 0.2)
 for (benchmark, name) in [(Benchmark.singleCore, "single_core"), (.multiCore, "multi_core")] {
     let result = try BenchmarkRunner().run(benchmark, warmupSeconds: 0, measurementSeconds: 0.05)
     let resultMachine: ReferenceMachine = result.referenceMachine
@@ -1086,8 +1161,21 @@ for (benchmark, name) in [(Benchmark.singleCore, "single_core"), (.multiCore, "m
     precondition(resultReference.warmupSeconds == reference.warmupSeconds)
     let resultScores = Dictionary(uniqueKeysWithValues: resultReference.results.map { ($0.benchmark, $0.score) })
     precondition(resultScores == scores)
-    expectMeasurementOutcome(result, benchmarkName: name, warmup: 0, measurement: 0.05)
+    expectMeasurementOutcome(result, unit: "iterations/s", referenceScore: scores[name]!, warmup: 0, measurement: 0.05)
 }
+let memory: ReferenceRun = piMemoryReferenceRun
+let memoryCases: [(Benchmark, String)] = [(.memoryBandwidth, "GB/s"), (.memoryLatency, "ns/access")]
+precondition(memory.results.map { $0.benchmark } == ["memory_bandwidth", "memory_latency"])
+precondition(memory.startedAtUnixSeconds != reference.startedAtUnixSeconds)
+for ((benchmark, unit), calibration) in zip(memoryCases, memory.results) {
+    let result = try BenchmarkRunner().run(benchmark, warmupSeconds: 0, measurementSeconds: 0.25)
+    precondition(result.success, result.reason ?? "Memory benchmark failed")
+    precondition(result.benchmark == benchmark)
+    precondition(result.referenceRun.startedAtUnixSeconds == memory.startedAtUnixSeconds)
+    precondition(result.referenceRun.results.map { $0.score } == memory.results.map { $0.score })
+    expectMeasurementOutcome(result, unit: unit, referenceScore: calibration.score, warmup: 0, measurement: 0.25)
+}
+print("Public Swift memory consumer verified")
 var copiedResults = result.referenceRun.results
 copiedResults.removeAll()
 precondition(result.referenceRun.results.count == 2 && piReferenceRun.results.count == 2)
@@ -1097,6 +1185,7 @@ print("Public Swift pi consumer verified")
     # No test-only macOS 13 target override: exercise the shipped deployment target.
     output = execute(['swift', 'run', 'Consumer'], consumer, environment)
     assert 'Public Swift pi consumer verified' in output
+    assert 'Public Swift memory consumer verified' in output
     assert 'Reference: Raspberry Pi 5 Model B Rev 1.0 (pi)' in output
     if 'Example outcome 0\n' in output:
         record = re.search(r'benchset \S+: ([\d.eE+-]+) iterations/s, ([\d.eE+-]+) x pi', output)

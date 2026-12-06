@@ -34,18 +34,17 @@ from tests.helpers import mock_suite
     ('process', 'render'), ('process', 'flush'), ('process', 'separator'), ('process', 'pending'),
     ('eligible-worker', 'render'), ('eligible-worker', 'flush'), ('eligible-worker', 'separator'),
 ])
-def test_sigint_interrupts_blocked_intermediate_output(operation: str, delivery: str) -> None:  # noqa: PLR0915 — One pipe, delivery handshake and cancellation lifetime.
+def test_sigint_interrupts_blocked_intermediate_output(operation: str, delivery: str) -> None:
     """Ctrl+C interrupts every intermediate output operation before native is acknowledged.
 
-    Fill a real pipe and keep its reader open without draining it. A proxy routes
-    exactly the selected output operation into that pipe; stderr synchronizes
-    SIGINT delivery. Unbuffered child output isolates this from shutdown flushes.
+    A proxy makes the selected output operation write more than a pipe can hold.
+    Read its first byte before delivering SIGINT so the write has already entered
+    the kernel. Leave the rest unread to keep the child blocked.
     A signal pending before handler restoration must bypass stdout altogether.
     The adversarial route selects the waiting worker when its mask permits it,
-    which POSIX also allows for process-directed SIGINT. A helper waits for the
-    main thread to enter write before delivery. It observes eligibility both
-    before publication and while waiting, detecting a late block or early
-    restore without depending on the kernel choosing a particular thread.
+    which POSIX also allows for process-directed SIGINT. The helper observes
+    eligibility both before publication and while waiting, detecting a late
+    block or early restore independently of the kernel's choice of thread.
     Start the five-second cancellation bound after the helper confirms actual
     signal delivery; its startup rendezvous can itself be scheduled late. The
     helper stays non-daemon until that acknowledgement is written, so a fast
@@ -57,14 +56,8 @@ def test_sigint_interrupts_blocked_intermediate_output(operation: str, delivery:
     command_reader, command_writer = os.pipe()
     process = None
     try:
-        os.set_blocking(writer, False)
-        try:
-            while True:
-                os.write(writer, b'x' * 4096)
-        except BlockingIOError:
-            pass
-        os.set_blocking(writer, True)
         program = r'''
+import os
 import signal
 import sys
 from benchset import cli
@@ -74,7 +67,9 @@ operation = sys.argv[1]
 def blocked_write():
     sys.stderr.write('blocked\n')
     sys.stderr.flush()
-    output.write('x')
+    payload = b'x' * (4 * 1024 * 1024)
+    if os.write(output.fileno(), payload) == len(payload):
+        raise AssertionError('the test write unexpectedly fit in the pipe')
 
 class Output:
     encoding = 'utf-8'
@@ -106,7 +101,7 @@ raise SystemExit(status)
 '''
         if delivery == 'eligible-worker':
             routing = r'''
-import os, queue, threading, time
+import queue, threading
 parked, waiting = threading.Event(), []
 class Messages(queue.Queue):
     def put(self, *args, **kwargs):
@@ -123,13 +118,6 @@ def deliver():
     if not os.read(int(sys.argv[2]), 1): return
     assert parked.wait(5), 'observer never waited for acknowledgement'
     main = threading.main_thread().ident
-    deadline = time.monotonic() + 5
-    while True:
-        frame = sys._current_frames().get(main)
-        if frame and frame.f_code is blocked_write.__code__ and frame.f_lineno == blocked_write.__code__.co_firstlineno + 3:
-            break
-        assert time.monotonic() < deadline, 'main thread never entered blocked write'
-        time.sleep(.001)
     signal.pthread_kill(waiting[0] if waiting[1] else main, signal.SIGINT)
     sys.stderr.write('delivered\n')
     sys.stderr.flush()
@@ -151,6 +139,8 @@ threading.Thread(target=deliver, daemon=False).start()
             return
         assert select.select([process.stderr], [], [], CLI_PROCESS_TIMEOUT)[0], 'output operation was never reached'
         assert process.stderr.readline() == 'blocked\n'
+        assert select.select([reader], [], [], CLI_PROCESS_TIMEOUT)[0], 'the child did not start writing to stdout'
+        assert os.read(reader, 1) == b'x'
         if delivery == 'eligible-worker':
             os.write(command_writer, b'!')
             assert select.select([process.stderr], [], [], CLI_PROCESS_TIMEOUT)[0], 'SIGINT was never delivered'
@@ -400,6 +390,30 @@ def test_real_entrypoints_accept_selection_order_numeric_forms_and_redirected_ou
     assert_short_cli_completed_or_no_work(result, names, float(warmup))
 
 
+@pytest.mark.parametrize(('benchmark', 'unit'), [
+    ('memory_bandwidth', 'GB/s'), ('memory_latency', 'ns/access'),
+])
+def test_real_entrypoints_report_memory_benchmarks(
+    invocation: Tuple[List[str], Dict[str, str]], benchmark: str, unit: str,
+) -> None:
+    command, environment = invocation
+    result = subprocess.run([*command, '--bench', benchmark, '--warmup', '0', '--duration', '0.2'],
+                            env=environment, capture_output=True, encoding='utf-8', check=False,
+                            timeout=CLI_PROCESS_TIMEOUT)
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr
+    assert 'Full Pi equivalent' not in result.stdout
+    metadata, samples = result.stdout.split('Samples:\n')
+    fields = {key.strip(): value for key, value in (line.split(' : ', 1) for line in metadata.splitlines())}
+    assert fields['Benchmark'] == benchmark
+    assert fields['Status'] == 'completed'
+    assert fields['Unit'] == unit
+    assert float(fields['Score'].replace(',', '')) > 0
+    assert int(fields['Iterations'].replace(',', '')) > 0
+    assert float(fields['Pi equivalent'].split()[0]) > 0
+    assert 'iterations/s' in samples.splitlines()[0]
+
+
 def test_defaults_repeated_options_and_environment_independence(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -458,9 +472,10 @@ def test_cli_help_keeps_explanations_and_copyable_examples_on_separate_lines(
     assert not captured.err
     paragraphs = captured.out.strip().split('\n\n')
     assert paragraphs[0].startswith('usage: benchset ')
-    assert paragraphs[1] == 'Sustained scalar CPU throughput and speed relative to Raspberry Pi 5.'
+    assert paragraphs[1] == 'Sustained CPU and memory performance relative to Raspberry Pi 5.'
     assert paragraphs[-2].splitlines() == [
         'Higher iterations/s is faster. Pi equivalent: 0.5 = half the Pi speed; 2 = twice.',
+        'Higher GB/s and lower ns/access are faster in the memory benchmarks.',
         'With no options, runs single_core then multi_core (about 6 minutes total).',
         'Ctrl+C cancels the run.',
         'Exit codes: 0 success, 1 failed, 2 invalid arguments, 130 cancelled.',
@@ -473,7 +488,7 @@ def test_cli_help_keeps_explanations_and_copyable_examples_on_separate_lines(
     ]
     options = ' '.join(paragraphs[2].split())
     for entry in (
-        '--bench {all,single_core,multi_core} Benchmark to run (default: all).',
+        '--bench {all,single_core,multi_core,memory_bandwidth,memory_latency} Benchmark to run (default: all).',
         '--warmup SECONDS Warmup excluded from the score (default: 120; zero allowed).',
         '--duration SECONDS Measurement duration, must be positive (default: 60).',
     ):
@@ -1214,8 +1229,11 @@ def test_missing_stdout_still_redirects_a_broken_stderr_at_shutdown(
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX terminal signals; Windows cancellation has direct tests')
 @pytest.mark.parametrize('phase', ['warmup', 'measurement'])
+@pytest.mark.parametrize(('benchmark', 'unit'), [
+    (None, 'iterations/s'), ('memory_bandwidth', 'GB/s'), ('memory_latency', 'ns/access'),
+])
 def test_real_ctrl_c_cancels_each_phase_and_stops_the_suite(
-    invocation: Tuple[List[str], Dict[str, str]], phase: str,
+    invocation: Tuple[List[str], Dict[str, str]], phase: str, benchmark: Optional[str], unit: str,
 ) -> None:
     """Real terminal progress remains cancellable in either active phase.
 
@@ -1230,7 +1248,8 @@ def test_real_ctrl_c_cancels_each_phase_and_stops_the_suite(
     command, environment = invocation
     environment = dict(environment, PYTHONFAULTHANDLER='1')
     master, slave = pty.openpty()
-    process = subprocess.Popen([*command, '--warmup', '20' if phase == 'warmup' else '0',
+    selection = ['--bench', benchmark] if benchmark is not None else []
+    process = subprocess.Popen([*command, *selection, '--warmup', '20' if phase == 'warmup' else '0',
                                 '--duration', '20'], env=environment, stdout=slave,
                                stderr=subprocess.PIPE, encoding='utf-8')
     os.close(slave)
@@ -1250,11 +1269,18 @@ def test_real_ctrl_c_cancels_each_phase_and_stops_the_suite(
             _output, diagnostic = process.communicate(timeout=5)
             pytest.fail('CLI did not finish cancellation within five seconds:\n' + diagnostic)
         assert process.returncode == 130
-        assert 'cancelled' in errors
         assert 'Traceback' not in errors
-        assert 'multi_core' not in errors
-        assert sum(line.startswith('Pi equivalent') for line in errors.splitlines()) == 1
-        assert 'Full Pi equivalent : —' in errors
+        fields, _samples = errors.split('Samples:\n')
+        values = {key.strip(): value for key, value in (line.split(' : ', 1) for line in fields.splitlines())}
+        assert values['Benchmark'] == (benchmark or 'single_core')
+        assert values['Status'] == values['Reason'] == 'cancelled'
+        assert values['Score'] == values['Pi equivalent'] == '—'
+        assert values['Unit'] == unit
+        if benchmark is None:
+            assert 'multi_core' not in errors
+            assert 'Full Pi equivalent : —' in errors
+        else:
+            assert 'Full Pi equivalent' not in errors
     finally:
         if process.poll() is None:
             process.kill()

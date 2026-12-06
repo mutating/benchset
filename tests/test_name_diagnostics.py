@@ -1,6 +1,6 @@
 """Caller string operators in unknown-benchmark diagnostics retain Python semantics."""
 
-from typing import List, Type
+from typing import List, Type, cast
 
 import pytest
 
@@ -30,6 +30,30 @@ def test_unknown_name_concatenation_preserves_prefix_and_result() -> None:
     assert result.benchmark is name
     assert result.reason is diagnostic
     assert calls == ['unknown benchmark: ']
+
+
+def test_string_proxy_retains_unknown_benchmark_diagnostic() -> None:
+    class NameProxy:
+        def __getattribute__(self, name: str) -> object:
+            if name == '__class__':
+                return str
+            return super().__getattribute__(name)
+
+        def __eq__(self, _other: object) -> bool:
+            return False
+
+        def __hash__(self) -> int:
+            raise AssertionError('benchmark lookup must not hash the caller name')
+
+        def __radd__(self, prefix: str) -> str:
+            return prefix + 'string proxy'
+
+    name = cast(str, NameProxy())
+    assert isinstance(name, str)
+    result = BenchmarkRunner().run(name, warmup_seconds=0, measurement_seconds=0.01)
+    assert result.status == 'failed'
+    assert result.benchmark is name
+    assert result.reason == 'unknown benchmark: string proxy'
 
 
 @pytest.mark.parametrize('error_type', [RuntimeError, OSError, OverflowError, ValueError,

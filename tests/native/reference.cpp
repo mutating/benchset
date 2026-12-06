@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include "memory_checks.h"
 
 /** Freeze the supported 64-bit wire layout independently of the Rust implementation.
  * Same-type field swaps preserve sizeof but make existing binaries read unrelated
@@ -268,5 +269,6 @@ int main() {
     result = BenchsetResultV3{};
     assert_views(canonical.first, canonical.second);
     assert(std::strcmp(machine.name, "Raspberry Pi 5 Model B Rev 1.0") == 0);
+    check_memory_benchmarks();
     std::cout << "C++ ABI 1 reference smoke passed\n";
 }

@@ -26,7 +26,7 @@ def forbidden(*args, **kwargs):
 ctypes.CDLL = forbidden
 import benchset
 from benchset import (
-    PI_REFERENCE_MACHINE, PI_REFERENCE_RUN, BenchmarkResult,
+    MEMORY_BENCHMARKS, PI_MEMORY_REFERENCE_RUN, PI_REFERENCE_MACHINE, PI_REFERENCE_RUN, BenchmarkResult,
     ReferenceMachine, ReferenceRun, run, run_all,
 )
 
@@ -42,6 +42,15 @@ for result in (BenchmarkResult('single_core'),):
     assert payload['reference_machine'] == asdict(PI_REFERENCE_MACHINE)
     assert payload['reference_run']['started_at_unix_seconds'] == 1792767590.517391
     assert 'started_at' not in payload['reference_run']
+memory_units = {'memory_bandwidth': 'GB/s', 'memory_latency': 'ns/access'}
+assert MEMORY_BENCHMARKS == tuple(memory_units)
+memory_scores = {entry.benchmark: entry.score for entry in PI_MEMORY_REFERENCE_RUN.results}
+assert tuple(memory_scores) == MEMORY_BENCHMARKS
+assert all(math.isfinite(score) and score > 0 for score in memory_scores.values())
+for name, unit in memory_units.items():
+    result = BenchmarkResult(name)
+    assert result.unit == unit
+    assert result.reference_run is PI_MEMORY_REFERENCE_RUN
 ctypes.CDLL = load_native
 assert run('unknown').reason == 'unknown benchmark: unknown'
 machine = asdict(PI_REFERENCE_MACHINE)
@@ -57,6 +66,15 @@ assert reference.end_temperature_c == 66.65
 assert reference.warmup_seconds == 1248.0
 expected = {'single_core': 47231.227029007096, 'multi_core': 181953.17419139884}
 assert {value.benchmark: value.score for value in reference.results} == expected
+
+def expect_no_work(result):
+    assert result.status == 'failed', result.reason
+    assert result.reason == 'measurement window was too short to complete any work'
+    assert result.iterations == result.checksum == 0
+    assert result.score is result.pi_equivalent is result.variation_percent is None
+    assert not result.unstable
+    assert all(sample.iterations == sample.iterations_per_second == 0 for sample in result.samples)
+
 results = [run(name, warmup_seconds=0, measurement_seconds=0.05) for name in expected]
 assert tuple(value.benchmark for value in results) == tuple(expected)
 for result in results:
@@ -66,17 +84,32 @@ for result in results:
         assert math.isfinite(result.pi_equivalent) and result.pi_equivalent > 0
         assert result.pi_equivalent == result.score / expected[result.benchmark]
     else:
-        assert result.status == 'failed', result.reason
-        assert result.reason == 'measurement window was too short to complete any work'
-        assert result.iterations == result.checksum == 0
-        assert result.score is result.pi_equivalent is result.variation_percent is None
-        assert not result.unstable
-        assert all(sample.iterations == sample.iterations_per_second == 0 for sample in result.samples)
+        expect_no_work(result)
     assert result.reference_machine is PI_REFERENCE_MACHINE
     assert result.reference_run is PI_REFERENCE_RUN
     payload = json.loads(json.dumps(asdict(result), allow_nan=False))
     assert payload['reference_machine'] == machine
     assert payload['reference_run'] == json.loads(json.dumps(asdict(reference)))
+for name, unit in memory_units.items():
+    result = run(name, warmup_seconds=0, measurement_seconds=0.25)
+    assert result.benchmark == name and result.unit == unit
+    assert result.reference_machine is PI_REFERENCE_MACHINE
+    assert result.reference_run is PI_MEMORY_REFERENCE_RUN
+    assert json.loads(json.dumps(asdict(result), allow_nan=False))['reference_run'] == json.loads(
+        json.dumps(asdict(PI_MEMORY_REFERENCE_RUN)))
+    if result.success:
+        assert result.iterations > 0 and result.elapsed_seconds >= 0.25
+        assert sum(sample.iterations for sample in result.samples) == result.iterations
+        assert result.samples[-1].elapsed_seconds == result.elapsed_seconds
+        rate = result.iterations / result.elapsed_seconds
+        if name == 'memory_bandwidth':
+            assert result.score == rate * 393_216 / 1e9
+            assert result.pi_equivalent == result.score / memory_scores[name]
+        else:
+            assert result.workers == 1 and result.score == 1e9 / (rate * 1024)
+            assert result.pi_equivalent == memory_scores[name] / result.score
+    else:
+        expect_no_work(result)
 suite = run_all(warmup_seconds=0, measurement_seconds=0.05)
 assert isinstance(suite, benchset.SuiteResult)
 assert isinstance(suite.results, tuple)
@@ -91,7 +124,7 @@ print('Installed API: result references, JSON, typing and pi equivalents verifie
 '''
 
 
-def verify_cli(output, errors='', returncode=0, measurement_seconds=0.05):
+def verify_cli(output, errors='', returncode=0, measurement_seconds=0.05, *, benchmark=None):
     """Check completed results or the exact no-work failure of a short window."""
     output, errors = output.replace('\r\n', '\n'), errors.replace('\r\n', '\n')
     if '\r' in output + errors or '\x1b' in output + errors:
@@ -101,9 +134,12 @@ def verify_cli(output, errors='', returncode=0, measurement_seconds=0.05):
         summaries = [line for line in text.splitlines() if line.startswith('Full Pi equivalent')]
         if len(summaries) > 1:
             raise RuntimeError('the installed CLI produced duplicate suite summaries')
+        if benchmark is not None and summaries:
+            raise RuntimeError('the installed CLI produced a suite summary for one benchmark')
     output = '\n'.join(line for line in output.splitlines() if not line.startswith('Full Pi equivalent')).rstrip()
     errors = '\n'.join(line for line in errors.splitlines() if not line.startswith('Full Pi equivalent')).rstrip()
-    names = ('single_core', 'multi_core')
+    names = ('single_core', 'multi_core') if benchmark is None else (benchmark,)
+    unit = {'memory_bandwidth': 'GB/s', 'memory_latency': 'ns/access'}.get(benchmark, 'iterations/s')
     completed = output.rstrip().split('\n\n') if output else []
     failed = errors.rstrip().split('\n\n') if errors else []
     if ('\r' in output + errors or '\x1b' in output + errors
@@ -124,7 +160,7 @@ def verify_cli(output, errors='', returncode=0, measurement_seconds=0.05):
             if (set(fields) != expected_fields or len(fields) != len(table.splitlines())
                     or fields['Benchmark'] != names[index]
                     or fields['Reference machine'] != 'Raspberry Pi 5 Model B Rev 1.0 (pi)'
-                    or fields['Unit'] != 'iterations/s' or int(fields['Workers']) < 1
+                    or fields['Unit'] != unit or int(fields['Workers']) < 1
                     or float(fields['Warmup seconds']) != 0
                     or float(fields['Measurement seconds']) != measurement_seconds):
                 raise RuntimeError('the installed CLI produced invalid result fields')

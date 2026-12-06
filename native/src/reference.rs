@@ -1,4 +1,4 @@
-//! Immutable calibration of the unchanged scalar kernel, measured on a Pi 5.
+//! Immutable benchmark calibrations, measured on a Raspberry Pi 5.
 
 /// Installed hardware capacity; memory is bytes, not Linux's usable MemTotal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,16 +12,16 @@ pub struct ReferenceMachine {
     pub cpu_cores: u32,
 }
 
-/// One benchmark's sustained iterations/second, pooled across three repeats.
+/// One benchmark's pooled score, in that benchmark's primary unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReferenceBenchmarkResult {
     pub benchmark: &'static str,
     pub score: f64,
 }
 
-/// The six final calibration runs, from the first warmup to the last measurement.
+/// A calibration series, from the first warmup to the last measurement.
 /// Timestamp: UTC Unix seconds recorded on the Pi. Temperatures: Celsius.
-/// Scores pool iterations / actual seconds across three repeats per benchmark.
+/// Scores use the pooled work and actual elapsed time for each benchmark.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReferenceRun {
     /// UTC Unix seconds at the start of the series' first warmup.
@@ -65,12 +65,38 @@ pub static PI_REFERENCE_RUN: ReferenceRun = ReferenceRun {
     ],
 };
 
+/// Calibration of the memory kernels measured on the Raspberry Pi 5.
+pub static PI_MEMORY_REFERENCE_RUN: ReferenceRun = ReferenceRun {
+    started_at_unix_seconds: 1796577331.1863873,
+    start_temperature_c: 44.65,
+    end_temperature_c: 48.5,
+    warmup_seconds: 120.0,
+    results: &[
+        ReferenceBenchmarkResult {
+            benchmark: "memory_bandwidth",
+            score: 4.120940759452977,
+        },
+        ReferenceBenchmarkResult {
+            benchmark: "memory_latency",
+            score: 103.55097342413424,
+        },
+    ],
+};
+
 impl crate::Benchmark {
-    /// Sustained iterations/second on the reference machine for this workload.
+    /// Series that calibrated this workload.
+    pub fn reference_run(self) -> &'static ReferenceRun {
+        match self {
+            Self::SingleCore | Self::MultiCore => &PI_REFERENCE_RUN,
+            Self::MemoryBandwidth | Self::MemoryLatency => &PI_MEMORY_REFERENCE_RUN,
+        }
+    }
+
+    /// Score on the reference machine, in this workload's primary unit.
     pub fn reference_score(self) -> f64 {
-        PI_REFERENCE_RUN.results[match self {
-            Self::SingleCore => 0,
-            Self::MultiCore => 1,
+        self.reference_run().results[match self {
+            Self::SingleCore | Self::MemoryBandwidth => 0,
+            Self::MultiCore | Self::MemoryLatency => 1,
         }]
         .score
     }

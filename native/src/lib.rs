@@ -1,22 +1,26 @@
-//! Sustained scalar CPU throughput, available through Rust and a C ABI.
+//! Sustained CPU and memory benchmarks, available through Rust and a C ABI.
 include!("catalog.rs");
 mod ffi;
 mod kernel;
+mod memory;
 mod reference;
 
 pub use reference::{
-    ReferenceBenchmarkResult, ReferenceMachine, ReferenceRun, PI_REFERENCE_MACHINE,
-    PI_REFERENCE_RUN,
+    ReferenceBenchmarkResult, ReferenceMachine, ReferenceRun, PI_MEMORY_REFERENCE_RUN,
+    PI_REFERENCE_MACHINE, PI_REFERENCE_RUN,
 };
 
 use kernel::Kernel;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+const BATCH_ITERATIONS: u64 = 8;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const SAMPLE_SECONDS: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -33,15 +37,45 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+#[derive(Clone)]
+pub struct Cancellation(Arc<CancellationState>);
+
+struct CancellationState {
+    created: Instant,
+    // Zero means active. Otherwise this stores the time of the first request
+    // in nanoseconds relative to creation, plus one.
+    requested_ns: AtomicU64,
+}
+
+impl Default for Cancellation {
+    fn default() -> Self {
+        Self(Arc::new(CancellationState {
+            created: Instant::now(),
+            requested_ns: AtomicU64::new(0),
+        }))
+    }
+}
 
 impl Cancellation {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        let elapsed = self.0.created.elapsed().as_nanos();
+        let encoded = elapsed.min(u128::from(u64::MAX - 1)) as u64 + 1;
+        let _ =
+            self.0
+                .requested_ns
+                .compare_exchange(0, encoded, Ordering::Relaxed, Ordering::Relaxed);
     }
+
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.requested_ns.load(Ordering::Relaxed) != 0
+    }
+
+    fn requested_at(&self) -> Option<Instant> {
+        self.0
+            .requested_ns
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(|ns| self.0.created + Duration::from_nanos(ns))
     }
 }
 
@@ -97,7 +131,7 @@ pub struct BenchmarkResult {
     pub samples: Vec<Sample>,
     pub variation_percent: Option<f64>,
     pub unstable: bool,
-    /// `score / benchmark.reference_score()`, using the same workload's Pi score.
+    /// Throughput divided by reference throughput, or reference latency divided by latency.
     /// Present for completed results, including unstable ones; otherwise `None`.
     pub pi_equivalent: Option<f64>,
     /// Shared calibration, available for every status and independent of this run.
@@ -124,7 +158,7 @@ impl BenchmarkResult {
             unstable: false,
             pi_equivalent: None,
             reference_machine: &PI_REFERENCE_MACHINE,
-            reference_run: &PI_REFERENCE_RUN,
+            reference_run: benchmark.reference_run(),
         }
     }
 }
@@ -251,7 +285,7 @@ fn aggregate<T: AggregateValue>(
     values[0].exponential(logarithms / BENCHMARKS.len() as f64)
 }
 
-/// Run every benchmark in order, stopping after failure or cancellation.
+/// Run the CPU suite in order, stopping after failure or cancellation.
 /// Progress includes the benchmark being measured and runs on the calling thread.
 pub fn run_all(
     options: Options,
@@ -319,8 +353,125 @@ impl Timing {
             return None;
         }
         let elapsed = now.duration_since(self.warm_end).as_secs_f64();
-        (elapsed - last_elapsed >= 1.0).then_some(elapsed)
+        (elapsed - last_elapsed >= SAMPLE_SECONDS).then_some(elapsed)
     }
+}
+
+struct WarmupGate {
+    remaining: Mutex<usize>,
+    ready: Condvar,
+    measurement_start: OnceLock<Instant>,
+}
+
+impl WarmupGate {
+    fn new(workers: usize) -> Self {
+        Self {
+            remaining: Mutex::new(workers),
+            ready: Condvar::new(),
+            measurement_start: OnceLock::new(),
+        }
+    }
+
+    fn arrive(&self, stopped: impl Fn() -> bool) -> Option<Instant> {
+        let mut remaining = self.remaining.lock().unwrap();
+        if stopped() {
+            return None;
+        }
+        *remaining -= 1;
+        if *remaining == 0 {
+            self.measurement_start.set(Instant::now()).unwrap();
+            self.ready.notify_all();
+        }
+        while self.measurement_start.get().is_none() && !stopped() {
+            // Cancellation and unwinding can stop workers before they arrive.
+            remaining = self.ready.wait_timeout(remaining, POLL_INTERVAL).unwrap().0;
+        }
+        self.measurement_start.get().copied()
+    }
+}
+
+fn measure_batches(
+    start: Instant,
+    duration: Duration,
+    counter: &AtomicU64,
+    stopped: impl Fn() -> bool,
+    mut batch: impl FnMut(),
+    mut now: impl FnMut() -> Instant,
+) -> Duration {
+    let mut last_completion = Duration::ZERO;
+    // Check cancellation after the clock read, which may have been delayed.
+    while now().saturating_duration_since(start) < duration && !stopped() {
+        batch();
+        last_completion = now().saturating_duration_since(start);
+        counter.fetch_add(BATCH_ITERATIONS, Ordering::Relaxed);
+    }
+    last_completion
+}
+
+fn memory_observation(
+    start: Instant,
+    duration: Duration,
+    before: Instant,
+    after: Instant,
+) -> Option<Instant> {
+    let snapshot_time = after.duration_since(before);
+    if snapshot_time > POLL_INTERVAL || after.duration_since(start) >= duration {
+        return None;
+    }
+    Some(before + snapshot_time / 2)
+}
+
+fn memory_sample_is_full(start_seconds: f64, end_seconds: f64) -> bool {
+    // Observations come from a nanosecond clock. Rounding out the floating
+    // conversion error keeps a one-second interval on the full-sample side.
+    ((end_seconds - start_seconds) * 1e9).round() >= SAMPLE_SECONDS * 1e9
+}
+
+fn memory_progress_seconds(
+    start: Instant,
+    measured: Option<Instant>,
+    now: Instant,
+    options: Options,
+) -> f64 {
+    match measured {
+        Some(start) => {
+            options.warmup.as_secs_f64() + now.saturating_duration_since(start).as_secs_f64()
+        }
+        None => now
+            .saturating_duration_since(start)
+            .min(options.warmup)
+            .as_secs_f64(),
+    }
+}
+
+fn memory_poll(
+    measurement_start: impl FnOnce() -> Option<Instant>,
+    worker_exited: impl FnOnce() -> bool,
+    duration: Duration,
+    now: impl FnOnce() -> Instant,
+) -> (Duration, bool) {
+    // A worker can finish during a progress callback. Check for a measurement
+    // start after observing exits to distinguish that case from a lost worker
+    // before the gate opened.
+    let worker_exited = worker_exited();
+    match measurement_start() {
+        Some(start) => (duration.saturating_sub(now().duration_since(start)), false),
+        None => (POLL_INTERVAL, worker_exited),
+    }
+}
+
+fn memory_window_elapsed(
+    start: Option<Instant>,
+    duration: Duration,
+    cancelled_at: Option<Instant>,
+    last_batch_seconds: f64,
+) -> f64 {
+    let floor = start.map_or(Duration::ZERO, |start| {
+        cancelled_at.map_or(duration, |cancel| {
+            cancel.saturating_duration_since(start).min(duration)
+        })
+    });
+    last_batch_seconds.max(floor.as_secs_f64())
 }
 
 struct Workers {
@@ -388,6 +539,32 @@ impl Runtime for System {
     }
 }
 
+// The CPU input is only 4 KiB and stays in its worker; keep it inline to avoid another allocation.
+#[allow(clippy::large_enum_variant)]
+enum Workload {
+    Cpu(Kernel),
+    Bandwidth(memory::Bandwidth),
+    Latency(memory::Latency),
+}
+
+impl Workload {
+    fn batch(&mut self) -> u64 {
+        match self {
+            Self::Cpu(kernel) => batch(|| kernel.step()),
+            Self::Bandwidth(kernel) => batch(|| kernel.step()),
+            Self::Latency(kernel) => batch(|| kernel.step()),
+        }
+    }
+}
+
+fn batch(mut step: impl FnMut() -> u64) -> u64 {
+    let mut checksum = 0;
+    for _ in 0..BATCH_ITERATIONS {
+        checksum = step();
+    }
+    checksum
+}
+
 fn run_with(
     benchmark: Benchmark,
     options: Options,
@@ -409,8 +586,11 @@ fn run_with(
     }
     let _active = ActiveGuard;
     let count = match benchmark {
-        Benchmark::SingleCore => 1,
-        Benchmark::MultiCore => match runtime.available_cpus() {
+        Benchmark::SingleCore | Benchmark::MemoryLatency => 1,
+        Benchmark::MultiCore | Benchmark::MemoryBandwidth => match runtime.available_cpus() {
+            Ok(count) if benchmark == Benchmark::MemoryBandwidth => {
+                count.min(memory::BANDWIDTH_BLOCKS)
+            }
             Ok(count) => count,
             Err(error) => {
                 result.reason = format!("cannot determine available CPUs: {error}");
@@ -425,6 +605,9 @@ fn run_with(
         return result;
     }
 
+    let memory = benchmark.is_memory();
+    let warmup_gate =
+        (memory && !options.warmup.is_zero()).then(|| Arc::new(WarmupGate::new(count)));
     let counters: Vec<_> = (0..count).map(|_| Arc::new(Counters::default())).collect();
     let timing = Arc::new(OnceLock::<Timing>::new());
     // A channel releases initialized workers. Unlike a barrier it also permits
@@ -442,12 +625,21 @@ fn run_with(
         let worker_stop = stop.clone();
         let timing = timing.clone();
         let gate = start_gate.clone();
+        let warmup_gate = warmup_gate.clone();
         let ready = ready_tx.clone();
         let worker_runtime = runtime.clone();
         let handle = runtime.spawn(
             index,
             Box::new(move || {
-                let kernel = worker_runtime.kernel(index);
+                let kernel = match benchmark {
+                    Benchmark::SingleCore | Benchmark::MultiCore => {
+                        worker_runtime.kernel(index).map(Workload::Cpu)
+                    }
+                    Benchmark::MemoryBandwidth => {
+                        memory::Bandwidth::new(index, count).map(Workload::Bandwidth)
+                    }
+                    Benchmark::MemoryLatency => memory::Latency::new().map(Workload::Latency),
+                };
                 let _ = ready.send(kernel.as_ref().map(|_| ()).map_err(Clone::clone));
                 drop(ready);
                 let mut kernel = match kernel {
@@ -465,31 +657,54 @@ fn run_with(
                 }
                 let times = *timing.get().unwrap();
                 let mut checksum = 0;
-                loop {
-                    let now = Instant::now();
-                    if worker_stop.load(Ordering::Relaxed)
-                        || token.is_cancelled()
-                        || now >= times.end
-                    {
-                        break;
-                    }
-                    let warmup = times.is_warmup(now);
-                    // Publish once per eight iterations, never contend on a shared counter.
-                    for _ in 0..8 {
-                        checksum = kernel.step();
-                    }
-                    let phase_counter = if warmup {
-                        &counter.warmup
+                let stopped = || worker_stop.load(Ordering::Relaxed) || token.is_cancelled();
+                let elapsed = if memory {
+                    let mut next_batch = || checksum = kernel.batch();
+                    let start = if let Some(gate) = warmup_gate {
+                        measure_batches(
+                            times.start,
+                            options.warmup,
+                            &counter.warmup,
+                            stopped,
+                            &mut next_batch,
+                            Instant::now,
+                        );
+                        gate.arrive(stopped)
                     } else {
-                        &counter.measurement
+                        Some(times.warm_end)
                     };
-                    phase_counter.fetch_add(8, Ordering::Relaxed);
-                }
-                let end = Instant::now();
-                let elapsed = end.saturating_duration_since(times.warm_end).as_nanos();
-                counter
-                    .finish_ns
-                    .store(elapsed.min(u128::from(u64::MAX)) as u64, Ordering::Relaxed);
+                    start.map_or(Duration::ZERO, |start| {
+                        measure_batches(
+                            start,
+                            options.measurement,
+                            &counter.measurement,
+                            stopped,
+                            next_batch,
+                            Instant::now,
+                        )
+                    })
+                } else {
+                    loop {
+                        let now = Instant::now();
+                        if stopped() || now >= times.end {
+                            break;
+                        }
+                        let warmup = times.is_warmup(now);
+                        // Publish once per eight iterations, never contend on a shared counter.
+                        checksum = kernel.batch();
+                        let phase_counter = if warmup {
+                            &counter.warmup
+                        } else {
+                            &counter.measurement
+                        };
+                        phase_counter.fetch_add(BATCH_ITERATIONS, Ordering::Relaxed);
+                    }
+                    Instant::now().saturating_duration_since(times.warm_end)
+                };
+                counter.finish_ns.store(
+                    elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+                    Ordering::Relaxed,
+                );
                 counter.checksum.store(checksum, Ordering::Relaxed);
             }),
         );
@@ -536,49 +751,89 @@ fn run_with(
         .expect("timing is initialized exactly once");
     release(&start_gate);
     let total_seconds = options.warmup.as_secs_f64() + options.measurement.as_secs_f64();
+    let window_start = || match &warmup_gate {
+        Some(gate) => gate.measurement_start.get().copied(),
+        None => Some(times.warm_end),
+    };
     let mut last_progress = start.checked_sub(Duration::from_secs(1)).unwrap_or(start);
     let mut last_phase = Phase::Failed;
+    let mut last_fraction = 0.0;
     let mut last_sample_elapsed = 0.0;
     let mut last_sample_iterations = 0;
     loop {
         let now = Instant::now();
-        let warmup = times.is_warmup(now);
-        let (phase, phase_start, phase_duration) = if warmup {
-            (Phase::Warmup, times.start, options.warmup)
-        } else {
-            (Phase::Measurement, times.warm_end, options.measurement)
+        let measurement_start = window_start().filter(|&start| start <= now);
+        let warmup = measurement_start.is_none();
+        let (phase, phase_start, phase_duration) = match measurement_start {
+            Some(start) => (Phase::Measurement, start, options.measurement),
+            None => (Phase::Warmup, times.start, options.warmup),
         };
         let iterations = sum(&counters, warmup);
-        if let Some(elapsed) = times.sample_elapsed(now, last_sample_elapsed) {
-            append_sample(
-                &mut result.samples,
-                elapsed,
-                iterations,
-                &mut last_sample_elapsed,
-                &mut last_sample_iterations,
+        let observation = if memory {
+            memory_observation(phase_start, phase_duration, now, Instant::now())
+                .filter(|_| !cancellation.is_cancelled())
+        } else {
+            Some(now)
+        };
+        if let Some(observed) = observation {
+            let phase_elapsed = observed
+                .saturating_duration_since(phase_start)
+                .as_secs_f64();
+            let sample_elapsed = if memory {
+                (!warmup && memory_sample_is_full(last_sample_elapsed, phase_elapsed))
+                    .then_some(phase_elapsed)
+            } else {
+                times.sample_elapsed(now, last_sample_elapsed)
+            };
+            if let Some(elapsed) = sample_elapsed {
+                append_sample(
+                    &mut result.samples,
+                    elapsed,
+                    iterations,
+                    &mut last_sample_elapsed,
+                    &mut last_sample_iterations,
+                );
+            }
+            if last_phase != phase
+                || observed.duration_since(last_progress) >= Duration::from_millis(100)
+            {
+                let elapsed = if memory {
+                    memory_progress_seconds(times.start, measurement_start, observed, options)
+                } else {
+                    now.duration_since(times.start).as_secs_f64()
+                };
+                last_fraction = (elapsed / total_seconds).min(1.0);
+                on_progress(Progress {
+                    phase,
+                    workers: count as u32,
+                    fraction: last_fraction,
+                    phase_elapsed_seconds: phase_elapsed.min(phase_duration.as_secs_f64()),
+                    phase_duration_seconds: phase_duration.as_secs_f64(),
+                    iterations,
+                });
+                last_phase = phase;
+                last_progress = observed;
+            }
+        }
+        let (finished, abandoned, remaining) = if memory {
+            let (remaining, abandoned) = memory_poll(
+                window_start,
+                || warmup && workers.handles.iter().any(JoinHandle::is_finished),
+                options.measurement,
+                Instant::now,
             );
-        }
-        if last_phase != phase || now.duration_since(last_progress) >= Duration::from_millis(100) {
-            on_progress(Progress {
-                phase,
-                workers: count as u32,
-                fraction: (now.duration_since(times.start).as_secs_f64() / total_seconds).min(1.0),
-                phase_elapsed_seconds: now
-                    .saturating_duration_since(phase_start)
-                    .as_secs_f64()
-                    .min(phase_duration.as_secs_f64()),
-                phase_duration_seconds: phase_duration.as_secs_f64(),
-                iterations,
-            });
-            last_phase = phase;
-            last_progress = now;
-        }
-        if cancellation.is_cancelled() || now >= times.end {
+            (remaining.is_zero(), abandoned, remaining)
+        } else {
+            (
+                now >= times.end,
+                false,
+                times.end.saturating_duration_since(Instant::now()),
+            )
+        };
+        if cancellation.is_cancelled() || finished || abandoned {
             break;
         }
-        thread::sleep(
-            Duration::from_millis(10).min(times.end.saturating_duration_since(Instant::now())),
-        );
+        thread::sleep(POLL_INTERVAL.min(remaining));
     }
     stop.store(true, Ordering::Relaxed);
     let mut panicked = false;
@@ -586,8 +841,26 @@ fn run_with(
         panicked |= handle.join().is_err();
     }
     collect_counters(&mut result, &counters);
+    let cancelled_at = if memory {
+        cancellation.requested_at()
+    } else {
+        None
+    };
+    if memory && !panicked {
+        result.elapsed_seconds = memory_window_elapsed(
+            window_start(),
+            options.measurement,
+            cancelled_at,
+            result.elapsed_seconds,
+        );
+    }
     finish_samples(&mut result);
-    finish_result(&mut result, panicked, cancellation.is_cancelled());
+    let cancelled = if memory {
+        cancelled_at.is_some()
+    } else {
+        cancellation.is_cancelled()
+    };
+    finish_result(&mut result, panicked, cancelled);
     on_progress(Progress {
         phase: match result.status {
             Status::Completed => Phase::Completed,
@@ -597,6 +870,17 @@ fn run_with(
         workers: count as u32,
         fraction: if result.status == Status::Completed {
             1.0
+        } else if memory {
+            let elapsed = if result.elapsed_seconds > 0.0 {
+                options.warmup.as_secs_f64() + result.elapsed_seconds
+            } else {
+                cancelled_at
+                    .unwrap_or_else(Instant::now)
+                    .saturating_duration_since(times.start)
+                    .min(options.warmup)
+                    .as_secs_f64()
+            };
+            (elapsed / total_seconds).clamp(last_fraction, 1.0)
         } else {
             (Instant::now().duration_since(start).as_secs_f64() / total_seconds).min(1.0)
         },
@@ -664,11 +948,11 @@ fn finish_samples(result: &mut BenchmarkResult) {
     // A worker can finish between the coordinator's clock read and counter
     // snapshot during cancellation. Rebuild any tail extending past its actual
     // finish time, keeping samples consistent with the final measurement.
-    while result
-        .samples
-        .last()
-        .is_some_and(|sample| sample.elapsed_seconds >= result.elapsed_seconds)
-    {
+    while result.samples.last().is_some_and(|sample| {
+        sample.elapsed_seconds >= result.elapsed_seconds
+            || (result.benchmark.is_memory()
+                && !memory_sample_is_full(sample.elapsed_seconds, result.elapsed_seconds))
+    }) {
         result.samples.pop();
     }
     let mut last_elapsed = result
@@ -695,7 +979,12 @@ fn finish_result(result: &mut BenchmarkResult, panicked: bool, cancelled: bool) 
         result.reason = "measurement window was too short to complete any work".into();
     } else {
         result.status = Status::Completed;
-        let score = result.iterations as f64 / result.elapsed_seconds;
+        let rate = result.iterations as f64 / result.elapsed_seconds;
+        let score = match result.benchmark {
+            Benchmark::SingleCore | Benchmark::MultiCore => rate,
+            Benchmark::MemoryBandwidth => rate * memory::BYTES_PER_ITERATION as f64 / 1e9,
+            Benchmark::MemoryLatency => 1e9 / (rate * memory::ACCESSES_PER_ITERATION as f64),
+        };
         result.score = Some(score);
         result.pi_equivalent = Some(pi_equivalent(result.benchmark, score));
         if result.samples.len() >= 2 {
@@ -703,11 +992,11 @@ fn finish_result(result: &mut BenchmarkResult, panicked: bool, cancelled: bool) 
                 .samples
                 .iter()
                 .map(|sample| {
-                    sample.duration_seconds * (sample.iterations_per_second - score).powi(2)
+                    sample.duration_seconds * (sample.iterations_per_second - rate).powi(2)
                 })
                 .sum::<f64>()
                 / result.elapsed_seconds;
-            let variation_percent = variance.sqrt() / score * 100.0;
+            let variation_percent = variance.sqrt() / rate * 100.0;
             result.variation_percent = Some(variation_percent);
             result.unstable = variation_percent > 10.0;
         }
@@ -715,7 +1004,11 @@ fn finish_result(result: &mut BenchmarkResult, panicked: bool, cancelled: bool) 
 }
 
 fn pi_equivalent(benchmark: Benchmark, score: f64) -> f64 {
-    score / benchmark.reference_score()
+    let reference = benchmark.reference_score();
+    match benchmark {
+        Benchmark::MemoryLatency => reference / score,
+        _ => score / reference,
+    }
 }
 
 #[cfg(test)]
