@@ -110,7 +110,7 @@ fn stored_numeric_validation_ignores_fpu_flushing() {
 #[test]
 fn host_name_matching_preserves_comparison_order_and_fallback() {
     struct State {
-        answers: [i32; 2],
+        answers: [i32; 4],
         names: Vec<String>,
     }
     unsafe extern "C" fn matches(name: *const u8, size: u64, user: *mut c_void) -> i32 {
@@ -125,27 +125,34 @@ fn host_name_matching_preserves_comparison_order_and_fallback() {
     }
     unsafe {
         assert_eq!(benchset_benchmark_match(None, ptr::null_mut(), 0), 0);
+        assert_eq!(benchset_benchmark_match_catalog(None, ptr::null_mut()), 0);
         for (answers, execution, expected, calls) in [
-            ([0, 7], 0, 2, 2),
-            ([0, -1], 1, 2, 1),
-            ([7, -1], 0, 1, 1),
-            ([-1, 7], 0, 0, 1),
-            ([0, 0], 0, 0, 2),
+            ([0, 7, 0, 0], Some(0), 2, 2),
+            ([0, -1, 0, 0], Some(1), 2, 1),
+            ([7, -1, 0, 0], Some(0), 1, 1),
+            ([-1, 7, 0, 0], Some(0), 0, 1),
+            ([0, 0, 7, 0], Some(0), 0, 2),
+            ([0, 0, 0, 7], Some(0), 0, 2),
+            ([0, 0, 7, 0], None, 3, 3),
+            ([0, 0, 0, 7], None, 4, 4),
+            ([0, 0, -1, 7], None, 0, 3),
+            ([0, 0, 0, 0], None, 0, 4),
         ] {
             let mut state = State {
                 answers,
                 names: Vec::new(),
             };
-            assert_eq!(
-                benchset_benchmark_match(
-                    Some(matches),
-                    (&mut state as *mut State).cast(),
-                    execution
-                ),
-                expected
-            );
-            let expected_names = crate::BENCHMARKS.map(|benchmark| benchmark.name());
-            assert_eq!(state.names, expected_names[..calls]);
+            let user = (&mut state as *mut State).cast();
+            let actual = match execution {
+                Some(mode) => benchset_benchmark_match(Some(matches), user, mode),
+                None => benchset_benchmark_match_catalog(Some(matches), user),
+            };
+            assert_eq!(actual, expected);
+            let expected_names = crate::catalog()
+                .take(calls)
+                .map(Benchmark::name)
+                .collect::<Vec<_>>();
+            assert_eq!(state.names, expected_names);
         }
     }
 }
@@ -154,8 +161,10 @@ fn host_name_matching_preserves_comparison_order_and_fallback() {
 #[test]
 fn names_are_length_delimited_and_catalog_driven() {
     unsafe {
-        for benchmark in crate::BENCHMARKS {
+        for benchmark in crate::catalog() {
             let name = benchmark.name().as_bytes();
+            let unit = std::ffi::CStr::from_ptr(benchset_benchmark_unit(benchmark as u32));
+            assert_eq!(unit.to_str().unwrap(), benchmark.unit());
             assert_eq!(
                 benchset_benchmark_id(name.as_ptr(), name.len() as u64),
                 benchmark as u32
@@ -179,6 +188,7 @@ fn names_are_length_delimited_and_catalog_driven() {
         assert_eq!(benchset_benchmark_id(ptr::null(), 0), 0);
         assert_eq!(benchset_benchmark_id(ptr::null(), 1), 0);
         assert_eq!(benchset_benchmark_id(b"x".as_ptr(), u64::MAX), 0);
+        assert!(benchset_benchmark_unit(u32::MAX).is_null());
     }
 }
 

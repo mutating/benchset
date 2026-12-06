@@ -308,6 +308,91 @@ fn sticky_precancel_and_cancel_in_each_phase() {
 }
 
 #[test]
+fn memory_measurement_has_a_full_window_after_warmup() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    for benchmark in MEMORY_BENCHMARKS {
+        let mut events = Vec::new();
+        let result = run(
+            benchmark,
+            Options {
+                warmup: Duration::from_millis(120),
+                measurement: Duration::from_millis(1200),
+            },
+            &Cancellation::default(),
+            |progress| events.push(progress),
+        );
+        assert_eq!(result.status, Status::Completed, "{}", result.reason);
+        assert_eq!(result.warmup_seconds, 0.12);
+        assert!(result.elapsed_seconds >= result.measurement_seconds);
+        assert_eq!(events.last().unwrap().iterations, result.iterations);
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].fraction <= pair[1].fraction));
+        assert_eq!(
+            result.samples.iter().map(|s| s.iterations).sum::<u64>(),
+            result.iterations
+        );
+        assert_eq!(
+            result.samples.last().unwrap().elapsed_seconds,
+            result.elapsed_seconds
+        );
+    }
+}
+
+#[test]
+fn cancelling_a_memory_worker_preserves_only_the_measured_work() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    for (benchmark, phase) in [
+        (Benchmark::MemoryBandwidth, Phase::Warmup),
+        (Benchmark::MemoryBandwidth, Phase::Measurement),
+        (Benchmark::MemoryLatency, Phase::Warmup),
+        (Benchmark::MemoryLatency, Phase::Measurement),
+    ] {
+        let token = Cancellation::default();
+        let mut events = Vec::new();
+        let result = run(
+            benchmark,
+            Options {
+                warmup: if phase == Phase::Warmup {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::ZERO
+                },
+                measurement: Duration::from_secs(10),
+            },
+            &token,
+            |progress| {
+                if progress.phase == phase && progress.iterations > 0 {
+                    token.cancel();
+                }
+                events.push(progress);
+            },
+        );
+        assert_eq!(result.status, Status::Cancelled);
+        assert!(result.score.is_none());
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal.phase, Phase::Cancelled);
+        assert_eq!(terminal.phase_elapsed_seconds, result.elapsed_seconds);
+        let last_work = events[events.len() - 2];
+        assert_eq!(last_work.phase, phase);
+        assert!(last_work.iterations > 0);
+        assert!(terminal.fraction >= last_work.fraction);
+        if phase == Phase::Warmup {
+            assert_eq!(result.elapsed_seconds, 0.0);
+            assert_eq!(result.iterations, 0);
+            assert!(result.samples.is_empty());
+        } else {
+            assert!(result.elapsed_seconds >= last_work.phase_elapsed_seconds);
+            assert!(result.iterations >= last_work.iterations);
+            assert_eq!(
+                terminal.fraction,
+                (result.elapsed_seconds / result.measurement_seconds).min(1.0)
+            );
+        }
+    }
+}
+
+#[test]
 fn concurrent_and_reentrant_runs_do_not_damage_winner() {
     let _serial = TEST_LOCK.lock().unwrap();
     let token = Cancellation::default();

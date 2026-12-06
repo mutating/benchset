@@ -23,20 +23,47 @@ pub unsafe extern "C" fn benchset_benchmark_id(name: *const u8, size: u64) -> u3
         .map_or(0, |benchmark| benchmark as u32)
 }
 
+#[no_mangle]
+pub extern "C" fn benchset_benchmark_unit(benchmark: u32) -> *const c_char {
+    Benchmark::from_id(benchmark)
+        .map_or(ptr::null(), |benchmark| benchmark.unit_c().as_ptr().cast())
+}
+
 pub type NameMatcher = Option<unsafe extern "C" fn(*const u8, u64, *mut c_void) -> i32>;
 
-/// The catalog selects comparison order; execution retains the legacy final fallback.
+/// Compare CPU suite names. Execution retains the multi-core fallback.
 #[no_mangle]
 pub unsafe extern "C" fn benchset_benchmark_match(
     matcher: NameMatcher,
     user: *mut c_void,
     execution: u32,
 ) -> u32 {
+    let cpu = crate::BENCHMARKS;
+    let (count, fallback) = if execution == 0 {
+        (cpu.len(), 0)
+    } else {
+        (cpu.len() - 1, cpu[cpu.len() - 1] as u32)
+    };
+    unsafe { match_benchmarks(cpu.into_iter().take(count), matcher, user, fallback) }
+}
+
+/// Match a name against every supported benchmark and return its exact ID.
+#[no_mangle]
+pub unsafe extern "C" fn benchset_benchmark_match_catalog(
+    matcher: NameMatcher,
+    user: *mut c_void,
+) -> u32 {
+    unsafe { match_benchmarks(crate::catalog(), matcher, user, 0) }
+}
+
+unsafe fn match_benchmarks(
+    candidates: impl Iterator<Item = Benchmark>,
+    matcher: NameMatcher,
+    user: *mut c_void,
+    fallback: u32,
+) -> u32 {
     let Some(matcher) = matcher else { return 0 };
-    for (index, benchmark) in crate::BENCHMARKS.into_iter().enumerate() {
-        if execution != 0 && index + 1 == crate::BENCHMARKS.len() {
-            return benchmark as u32;
-        }
+    for benchmark in candidates {
         let name = benchmark.name().as_bytes();
         match unsafe { matcher(name.as_ptr(), name.len() as u64, user) } {
             value if value > 0 => return benchmark as u32,
@@ -44,7 +71,7 @@ pub unsafe extern "C" fn benchset_benchmark_match(
             _ => return 0,
         }
     }
-    0
+    fallback
 }
 
 #[no_mangle]

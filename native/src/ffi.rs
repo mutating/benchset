@@ -1,8 +1,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::{
-    run, Benchmark, BenchmarkResult, Cancellation, Options, Progress, Status,
-    DEFAULT_MEASUREMENT_SECONDS, DEFAULT_WARMUP_SECONDS, PI_REFERENCE_MACHINE, PI_REFERENCE_RUN,
+    run, Benchmark, BenchmarkResult, Cancellation, Options, Progress, ReferenceRun, Status,
+    DEFAULT_MEASUREMENT_SECONDS, DEFAULT_WARMUP_SECONDS, PI_MEMORY_REFERENCE_RUN,
+    PI_REFERENCE_MACHINE, PI_REFERENCE_RUN,
 };
 use std::ffi::{c_char, c_void, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -106,44 +107,60 @@ pub struct CReferenceBenchmarkResult {
     pub score: f64,
 }
 
-struct ReferenceStrings {
-    machine: [CString; 5],
-    benchmarks: Vec<CString>,
+struct ReferenceView {
+    run: CReferenceRun,
+    results: Vec<(CString, f64)>,
 }
 
-fn reference_strings() -> &'static ReferenceStrings {
-    static STRINGS: OnceLock<ReferenceStrings> = OnceLock::new();
-    STRINGS.get_or_init(|| ReferenceStrings {
-        machine: [
-            PI_REFERENCE_MACHINE.name,
-            PI_REFERENCE_MACHINE.short_name,
-            PI_REFERENCE_MACHINE.os_name,
-            PI_REFERENCE_MACHINE.os_version,
-            PI_REFERENCE_MACHINE.cpu_architecture,
-        ]
-        .map(|value| CString::new(value).expect("reference strings contain no NUL")),
-        benchmarks: PI_REFERENCE_RUN
-            .results
-            .iter()
-            .map(|value| CString::new(value.benchmark).expect("reference names contain no NUL"))
-            .collect(),
-    })
+impl ReferenceView {
+    fn new(reference: &ReferenceRun) -> Self {
+        Self {
+            run: CReferenceRun {
+                started_at_unix_seconds: reference.started_at_unix_seconds,
+                start_temperature_c: reference.start_temperature_c,
+                end_temperature_c: reference.end_temperature_c,
+                warmup_seconds: reference.warmup_seconds,
+                result_count: reference.results.len() as u64,
+            },
+            results: reference
+                .results
+                .iter()
+                .map(|value| {
+                    (
+                        CString::new(value.benchmark).expect("reference names contain no NUL"),
+                        value.score,
+                    )
+                })
+                .collect(),
+        }
+    }
 }
 
 struct ReferenceViews {
     machine: CReferenceMachine,
-    run: CReferenceRun,
+    cpu: ReferenceView,
+    memory: ReferenceView,
 }
 
-// SAFETY: All pointers borrow immutable strings in reference_strings() for the library's
+// SAFETY: The machine pointers borrow immutable strings in STRINGS for the library's
 // lifetime. The views are initialized once and exposed only through const pointers.
 unsafe impl Send for ReferenceViews {}
 unsafe impl Sync for ReferenceViews {}
 
 fn reference_views() -> &'static ReferenceViews {
+    static STRINGS: OnceLock<[CString; 5]> = OnceLock::new();
     static VIEWS: OnceLock<ReferenceViews> = OnceLock::new();
     VIEWS.get_or_init(|| {
-        let strings = &reference_strings().machine;
+        let strings = STRINGS.get_or_init(|| {
+            [
+                PI_REFERENCE_MACHINE.name,
+                PI_REFERENCE_MACHINE.short_name,
+                PI_REFERENCE_MACHINE.os_name,
+                PI_REFERENCE_MACHINE.os_version,
+                PI_REFERENCE_MACHINE.cpu_architecture,
+            ]
+            .map(|value| CString::new(value).expect("reference strings contain no NUL"))
+        });
         ReferenceViews {
             machine: CReferenceMachine {
                 name: strings[0].as_ptr(),
@@ -154,15 +171,18 @@ fn reference_views() -> &'static ReferenceViews {
                 memory_bytes: PI_REFERENCE_MACHINE.memory_bytes,
                 cpu_cores: PI_REFERENCE_MACHINE.cpu_cores,
             },
-            run: CReferenceRun {
-                started_at_unix_seconds: PI_REFERENCE_RUN.started_at_unix_seconds,
-                start_temperature_c: PI_REFERENCE_RUN.start_temperature_c,
-                end_temperature_c: PI_REFERENCE_RUN.end_temperature_c,
-                warmup_seconds: PI_REFERENCE_RUN.warmup_seconds,
-                result_count: PI_REFERENCE_RUN.results.len() as u64,
-            },
+            cpu: ReferenceView::new(&PI_REFERENCE_RUN),
+            memory: ReferenceView::new(&PI_MEMORY_REFERENCE_RUN),
         }
     })
+}
+
+fn reference_view(benchmark: Benchmark) -> &'static ReferenceView {
+    let views = reference_views();
+    match benchmark {
+        Benchmark::SingleCore | Benchmark::MultiCore => &views.cpu,
+        Benchmark::MemoryBandwidth | Benchmark::MemoryLatency => &views.memory,
+    }
 }
 
 #[no_mangle]
@@ -177,11 +197,22 @@ pub unsafe extern "C" fn benchset_reference_machine(out: *mut CReferenceMachine,
 
 #[no_mangle]
 pub unsafe extern "C" fn benchset_reference_run(out: *mut CReferenceRun, size: u32) -> i32 {
+    unsafe { benchset_reference_run_for(Benchmark::SingleCore as u32, out, size) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn benchset_reference_run_for(
+    benchmark: u32,
+    out: *mut CReferenceRun,
+    size: u32,
+) -> i32 {
     if out.is_null() || size as usize != std::mem::size_of::<CReferenceRun>() {
         return 0;
     }
-    let run = reference_views().run;
-    unsafe { out.write(run) };
+    let Some(benchmark) = Benchmark::from_id(benchmark) else {
+        return 0;
+    };
+    unsafe { out.write(reference_view(benchmark).run) };
     1
 }
 
@@ -191,15 +222,29 @@ pub unsafe extern "C" fn benchset_reference_result(
     out: *mut CReferenceBenchmarkResult,
     size: u32,
 ) -> i32 {
-    if out.is_null()
-        || size as usize != std::mem::size_of::<CReferenceBenchmarkResult>()
-        || index >= PI_REFERENCE_RUN.results.len() as u64
-    {
+    unsafe { benchset_reference_result_for(Benchmark::SingleCore as u32, index, out, size) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn benchset_reference_result_for(
+    benchmark: u32,
+    index: u64,
+    out: *mut CReferenceBenchmarkResult,
+    size: u32,
+) -> i32 {
+    if out.is_null() || size as usize != std::mem::size_of::<CReferenceBenchmarkResult>() {
         return 0;
     }
+    let (Some(benchmark), Ok(index)) = (Benchmark::from_id(benchmark), usize::try_from(index))
+    else {
+        return 0;
+    };
+    let Some((name, score)) = reference_view(benchmark).results.get(index) else {
+        return 0;
+    };
     let result = CReferenceBenchmarkResult {
-        benchmark: reference_strings().benchmarks[index as usize].as_ptr(),
-        score: PI_REFERENCE_RUN.results[index as usize].score,
+        benchmark: name.as_ptr(),
+        score: *score,
     };
     unsafe { out.write(result) };
     1
@@ -512,7 +557,7 @@ fn linked_result(result: &BenchmarkResult) -> CResultV3 {
     CResultV3 {
         base: extended_result(result),
         reference_machine: &views.machine,
-        reference_run: &views.run,
+        reference_run: &reference_view(result.benchmark).run,
     }
 }
 

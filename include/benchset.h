@@ -8,6 +8,8 @@ extern "C" {
 #define BENCHSET_ABI_VERSION 1u
 #define BENCHSET_SINGLE_CORE 1u
 #define BENCHSET_MULTI_CORE 2u
+#define BENCHSET_MEMORY_BANDWIDTH 3u
+#define BENCHSET_MEMORY_LATENCY 4u
 #define BENCHSET_COMPLETED 0u
 #define BENCHSET_CANCELLED 1u
 #define BENCHSET_FAILED 2u
@@ -36,7 +38,7 @@ typedef struct {
 /* ABI-1 result remains 88 bytes. New consumers use the size-checked V2 getter. */
 typedef struct {
     BenchsetResult base;
-    double pi_equivalent; /* base.score / this benchmark's reference score. */
+    double pi_equivalent; /* Throughput / Pi throughput, or Pi latency / latency. */
     uint32_t has_pi_equivalent;
 } BenchsetResultV2;
 typedef struct {
@@ -52,7 +54,7 @@ typedef struct {
 } BenchsetReferenceRun;
 typedef struct {
     const char *benchmark;
-    double score; /* Sustained iterations/s, pooled across three repeats. */
+    double score; /* Pooled score in the benchmark's primary unit. */
 } BenchsetReferenceBenchmarkResult;
 /* Additive result format; the complete V2 prefix remains unchanged. */
 typedef struct {
@@ -79,11 +81,17 @@ int32_t benchset_copy_double(BenchsetDoubleReader, void *user, double *out);
 int32_t benchset_default_config(BenchsetConfig *out);
 /* UTF-8 byte length, including any embedded NUL. Unknown names return 0. */
 uint32_t benchset_benchmark_id(const uint8_t *name, uint64_t size);
-/* Compare caller-owned host names with borrowed catalog UTF-8 names. A positive
- * return matches, zero continues, negative stops. Execution mode compares every
- * entry except the final fallback; validation mode checks the full catalog. */
+/* Library-lifetime UTF-8 score unit. Unknown IDs return NULL. */
+const char *benchset_benchmark_unit(uint32_t benchmark);
+/* Callbacks compare a caller-owned name with borrowed UTF-8 benchmark names.
+ * A positive return matches, zero continues, and a negative return stops. */
 typedef int32_t (*BenchsetNameMatcher)(const uint8_t *, uint64_t, void *);
+/* CPU suite lookup. Validation compares both CPU names. Nonzero execution
+ * compares single_core and falls back to multi_core. */
 uint32_t benchset_benchmark_match(BenchsetNameMatcher, void *user, uint32_t execution);
+/* Whole-catalog lookup. Returns the matching benchmark ID for BenchsetConfig,
+ * or 0 if no name matches or the callback stops. */
+uint32_t benchset_benchmark_match_catalog(BenchsetNameMatcher, void *user);
 /* Validation codes: 0 valid, 1 unknown benchmark, 2 warmup, 3 measurement.
  * Duration validation is independent of representability as a Rust Duration. */
 uint32_t benchset_duration_error(double warmup, double measurement);
@@ -116,10 +124,14 @@ int32_t benchset_result_v3(const BenchsetHandle *, BenchsetResultV3 *out, uint32
  * borrowed, immutable UTF-8, valid for the lifetime of the loaded library.
  * New getters return 1 on success, 0 for NULL/wrong exact size/unavailable
  * index; failure leaves out unchanged. Sizes include normal C ABI padding.
- * Reference result indices are zero-based and smaller than result_count. */
+ * Reference result indices are zero-based and smaller than result_count.
+ * The unqualified getters read the CPU series. The _for getters select the
+ * series by benchmark ID and reject an unknown ID. */
 int32_t benchset_reference_machine(BenchsetReferenceMachine *out, uint32_t out_size);
 int32_t benchset_reference_run(BenchsetReferenceRun *out, uint32_t out_size);
 int32_t benchset_reference_result(uint64_t index, BenchsetReferenceBenchmarkResult *out, uint32_t out_size);
+int32_t benchset_reference_run_for(uint32_t benchmark, BenchsetReferenceRun *out, uint32_t out_size);
+int32_t benchset_reference_result_for(uint32_t benchmark, uint64_t index, BenchsetReferenceBenchmarkResult *out, uint32_t out_size);
 int32_t benchset_sample(const BenchsetHandle *, uint64_t index, BenchsetSample *out);
 const char *benchset_reason(const BenchsetHandle *);
 void benchset_free(BenchsetHandle *);

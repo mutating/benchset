@@ -23,18 +23,7 @@ fn quoted(value: &str) -> String {
     output
 }
 
-fn main() {
-    let machine = &reference::PI_REFERENCE_MACHINE;
-    let run = &reference::PI_REFERENCE_RUN;
-    let benchmarks = catalog::BENCHMARKS
-        .map(|benchmark| {
-            format!(
-                "{{\"id\":{},\"name\":{}}}",
-                benchmark as u32,
-                quoted(benchmark.name())
-            )
-        })
-        .join(",");
+fn reference_run(run: &reference::ReferenceRun) -> String {
     let results = run
         .results
         .iter()
@@ -47,16 +36,49 @@ fn main() {
         })
         .collect::<Vec<_>>()
         .join(",");
+    format!(
+        concat!(
+            "{{\"started_at_unix_seconds\":{:?},\"start_temperature_c\":{:?},",
+            "\"end_temperature_c\":{:?},\"warmup_seconds\":{:?},\"results\":[{}]}}"
+        ),
+        run.started_at_unix_seconds,
+        run.start_temperature_c,
+        run.end_temperature_c,
+        run.warmup_seconds,
+        results
+    )
+}
+
+fn main() {
+    let machine = &reference::PI_REFERENCE_MACHINE;
+    let benchmarks = catalog::BENCHMARKS
+        .map(|benchmark| {
+            format!(
+                "{{\"id\":{},\"name\":{}}}",
+                benchmark as u32,
+                quoted(benchmark.name())
+            )
+        })
+        .join(",");
+    let memory_benchmarks = catalog::MEMORY_BENCHMARKS
+        .map(|benchmark| {
+            format!(
+                "{{\"id\":{},\"name\":{},\"unit\":{}}}",
+                benchmark as u32,
+                quoted(benchmark.name()),
+                quoted(benchmark.unit())
+            )
+        })
+        .join(",");
     let snapshot = format!(concat!(
-        "{{\"benchmarks\":[{}],\"default_warmup_seconds\":{:?},\"default_measurement_seconds\":{:?},",
+        "{{\"benchmarks\":[{}],\"memory_benchmarks\":[{}],\"default_warmup_seconds\":{:?},\"default_measurement_seconds\":{:?},",
         "\"reference_machine\":{{\"name\":{},\"short_name\":{},\"os_name\":{},\"os_version\":{},",
         "\"cpu_architecture\":{},\"memory_bytes\":{},\"cpu_cores\":{}}},",
-        "\"reference_run\":{{\"started_at_unix_seconds\":{:?},\"start_temperature_c\":{:?},",
-        "\"end_temperature_c\":{:?},\"warmup_seconds\":{:?},\"results\":[{}]}}}}\n"
-    ), benchmarks, catalog::DEFAULT_WARMUP_SECONDS, catalog::DEFAULT_MEASUREMENT_SECONDS,
+        "\"reference_run\":{},\"memory_reference_run\":{}}}\n"
+    ), benchmarks, memory_benchmarks, catalog::DEFAULT_WARMUP_SECONDS, catalog::DEFAULT_MEASUREMENT_SECONDS,
        quoted(machine.name), quoted(machine.short_name), quoted(machine.os_name), quoted(machine.os_version),
        quoted(machine.cpu_architecture), machine.memory_bytes, machine.cpu_cores,
-       run.started_at_unix_seconds, run.start_temperature_c, run.end_temperature_c, run.warmup_seconds, results);
+       reference_run(&reference::PI_REFERENCE_RUN), reference_run(&reference::PI_MEMORY_REFERENCE_RUN));
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("benchset-metadata.json");
     fs::write(&path, snapshot).unwrap();
     let mut encoded_path = String::new();

@@ -258,7 +258,7 @@ fn invalid_config_matrix() {
             "incompatible",
         ));
     }
-    for benchmark in [0, 3, u32::MAX] {
+    for benchmark in [0, 5, u32::MAX] {
         cases.push((
             Config {
                 benchmark,

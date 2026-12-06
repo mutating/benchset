@@ -43,5 +43,202 @@
     "end_callback_unix_seconds": 1792787659.691857,
     "timestamp_source": "Pi UTC wall clock; duration measurements used its monotonic clock",
     "nominal_memory_note": "8 GiB installed capacity; Linux MemTotal was 8317272064 bytes."
+  },
+  "memory": {
+    "run": {
+      "started_at_unix_seconds": 1796577331.1863873,
+      "start_temperature_c": 44.65,
+      "end_temperature_c": 48.5,
+      "warmup_seconds": 120,
+      "results": [
+        {
+          "benchmark": "memory_bandwidth",
+          "score": 4.120940759452977
+        },
+        {
+          "benchmark": "memory_latency",
+          "score": 103.55097342413424
+        }
+      ]
+    },
+    "totals": {
+      "memory_bandwidth": {
+        "unit": "GB/s",
+        "workers": 4,
+        "iterations": 1886464,
+        "elapsed_seconds": 180.004487209
+      },
+      "memory_latency": {
+        "unit": "ns/access",
+        "workers": 1,
+        "iterations": 1697552,
+        "elapsed_seconds": 180.00195792699998
+      }
+    },
+    "measurements": [
+      {
+        "repeat": 1,
+        "benchmark": "memory_bandwidth",
+        "workers": 4,
+        "score": 4.312629381379332,
+        "unit": "GB/s",
+        "iterations": 658080,
+        "elapsed_seconds": 60.002277589,
+        "variation_percent": 2.5841737127278206,
+        "unstable": false,
+        "started_at_unix_seconds": 1796577331.1863873,
+        "measurement_at_unix_seconds": 1796577451.1908188,
+        "ended_at_unix_seconds": 1796577511.1935623,
+        "start_temperature_c": 44.65,
+        "measurement_temperature_c": 51.25,
+        "end_temperature_c": 52.35
+      },
+      {
+        "repeat": 1,
+        "benchmark": "memory_latency",
+        "workers": 1,
+        "score": 103.54882490985301,
+        "unit": "ns/access",
+        "iterations": 565864,
+        "elapsed_seconds": 60.000821513,
+        "variation_percent": 0.5653703162435325,
+        "unstable": false,
+        "started_at_unix_seconds": 1796577511.4742982,
+        "measurement_at_unix_seconds": 1796577631.4761994,
+        "ended_at_unix_seconds": 1796577691.4760976,
+        "start_temperature_c": 50.15,
+        "measurement_temperature_c": 47.95,
+        "end_temperature_c": 47.4
+      },
+      {
+        "repeat": 2,
+        "benchmark": "memory_bandwidth",
+        "workers": 4,
+        "score": 3.997429956655774,
+        "unit": "GB/s",
+        "iterations": 609976,
+        "elapsed_seconds": 60.001632403,
+        "variation_percent": 3.1071666804900917,
+        "unstable": false,
+        "started_at_unix_seconds": 1796577691.563912,
+        "measurement_at_unix_seconds": 1796577811.566271,
+        "ended_at_unix_seconds": 1796577871.5696466,
+        "start_temperature_c": 47.95,
+        "measurement_temperature_c": 51.8,
+        "end_temperature_c": 54
+      },
+      {
+        "repeat": 2,
+        "benchmark": "memory_latency",
+        "workers": 1,
+        "score": 103.55093325671436,
+        "unit": "ns/access",
+        "iterations": 565848,
+        "elapsed_seconds": 60.000346605,
+        "variation_percent": 0.6706077180410868,
+        "unstable": false,
+        "started_at_unix_seconds": 1796577871.848334,
+        "measurement_at_unix_seconds": 1796577991.8565557,
+        "ended_at_unix_seconds": 1796578051.8494384,
+        "start_temperature_c": 52.35,
+        "measurement_temperature_c": 48.5,
+        "end_temperature_c": 46.85
+      },
+      {
+        "repeat": 3,
+        "benchmark": "memory_bandwidth",
+        "workers": 4,
+        "score": 4.052759680103596,
+        "unit": "GB/s",
+        "iterations": 618408,
+        "elapsed_seconds": 60.000577217,
+        "variation_percent": 3.264231590071694,
+        "unstable": false,
+        "started_at_unix_seconds": 1796578051.9376078,
+        "measurement_at_unix_seconds": 1796578171.9413822,
+        "ended_at_unix_seconds": 1796578231.9426084,
+        "start_temperature_c": 47.4,
+        "measurement_temperature_c": 54.55,
+        "end_temperature_c": 55.65
+      },
+      {
+        "repeat": 3,
+        "benchmark": "memory_latency",
+        "workers": 1,
+        "score": 103.5531621975321,
+        "unit": "ns/access",
+        "iterations": 565840,
+        "elapsed_seconds": 60.000789809,
+        "variation_percent": 0.6507947664748726,
+        "unstable": false,
+        "started_at_unix_seconds": 1796578232.221512,
+        "measurement_at_unix_seconds": 1796578352.2229543,
+        "ended_at_unix_seconds": 1796578412.223505,
+        "start_temperature_c": 54.55,
+        "measurement_temperature_c": 50.15,
+        "end_temperature_c": 48.5
+      }
+    ],
+    "provenance": {
+      "host": "pi-2.local",
+      "kernel": "Linux 7.0.0-1023-raspi",
+      "runtime_libc": "glibc 2.43",
+      "cpu_frequency_governor": "ondemand",
+      "process_affinity_cpus": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "measurement_seconds": 60,
+      "repeats_per_benchmark": 3,
+      "sequence": "Alternating bandwidth and latency, each with its own 120-second warmup.",
+      "pooling": "Bytes per iteration times pooled iterations per second, or one billion divided by pooled reads per second.",
+      "start_event": "First warmup progress callback of the first bandwidth run.",
+      "end_event": "Completed progress callback of the last latency run.",
+      "end_callback_unix_seconds": 1796578412.223505,
+      "timestamp_source": "Pi UTC wall clock for progress events and monotonic clock for benchmark intervals.",
+      "source_base_commit": "1ba4b2054701f7c133759c630af0429a41835af6",
+      "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)",
+      "build_inputs_sha256": {
+        "Cargo.lock": "5bef18a90d583f526a75ce38055765d4ed0f8cee35e55e0c1013a871a5e03f67",
+        "Cargo.toml": "44b627695b4f970d98faed020e362b3fe4394ea3cb0fb1382eb4bc679a8e5996",
+        "rust-toolchain.toml": "8292b79552b38f73aaa7410bd8b0226ddf9a5e2cb6516a139c0090723194e11a",
+        "include/benchset.h": "641736d94e107235e6b6aec59efe55eb061254b93765bcf6edde61c6181b34a9",
+        "native/src/catalog.rs": "f7f82d31681cdffb7dab993c15463622af24e423d0ad32907bd5698877191260",
+        "native/src/ffi.rs": "88062d408a5ca7e1cc788a807ea4df4489942b616f42b6b0109803a924e92f82",
+        "native/src/kernel.rs": "9c7dcb9d8ce59ae4b6b68feb969bc04418ea4680190914f33d525dcce1dee8ab",
+        "native/src/lib.rs": "4b20ffa49b0a54016527bbc81159210dc9ba4f30510eebced570aa70f397daba",
+        "native/src/memory.rs": "f4939ccbad27340da591de8942e569767bb24a4084bc2a6bca396b548d8cc35c",
+        "native/src/reference.rs": "016f4546fc2229f5f35834858fd8962a1ea9d048d7c0c3670fbefc934fe3a562",
+        "calibrate.c": "a4ea64106d58a17c59cf526730f39ce9ac975475b0728464fb5e3849b69d9b7e"
+      },
+      "binary_target": "aarch64-unknown-linux-gnu",
+      "linker": "Zig 0.15.2 cc targeting aarch64-linux-gnu.2.17",
+      "binary_format": "Release C ABI shared library loaded by a separate calibration driver.",
+      "binary_sha256": "cca368f0d6d5094f2bd5f2fe3109efadb6457406dc081804183dfafa84e9e329",
+      "driver_sha256": "b3040006d69ddc7a9ee4bb16fa542a83f772cb74cd34eb0c1e5c77ecd3a2a63f",
+      "superseded_reference": {
+        "binary_target": "aarch64-unknown-linux-musl",
+        "started_at_unix_seconds": 1796570231.4036407,
+        "results": [
+          {
+            "benchmark": "memory_bandwidth",
+            "score": 5.45343210678193
+          },
+          {
+            "benchmark": "memory_latency",
+            "score": 115.1610797051548
+          }
+        ]
+      },
+      "k3s": {
+        "active_state_before_and_after": "activating",
+        "main_pid_before_and_after": 929531,
+        "cgroup": "/system.slice/k3s.service",
+        "cgroup_cpu_usage_usec_at_start_and_end_of_pause": 84444880265,
+        "restored_state": "Thawed and verified that CPU accounting resumed under the original main PID."
+      }
+    }
   }
 }
