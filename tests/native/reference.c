@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "memory_checks.h"
 
 _Static_assert(BENCHSET_ABI_VERSION == 1u, "ABI version");
 _Static_assert(BENCHSET_SINGLE_CORE == 1u && BENCHSET_MULTI_CORE == 2u, "benchmark wire values");
@@ -245,6 +246,7 @@ int main(void) {
             assert_views(canonical_machine, canonical_run);
         }
     }
+    check_memory_benchmarks();
     puts("C ABI 1 reference smoke passed");
     return 0;
 }

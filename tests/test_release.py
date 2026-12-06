@@ -191,43 +191,76 @@ def test_release_checks_install_executable_test_dependencies(dependency: str) ->
     assert pin in command[4:], f'release checks must install {pin} before running all tests'
 
 
-@pytest.mark.parametrize('outcome', ['completed', 'no_work', 'unexpected_failure', 'wrong_reference', 'wrong_run'])
-def test_release_wheel_gate_checks_result_references_without_requiring_cpu_time(
-    monkeypatch: pytest.MonkeyPatch, outcome: str,
+@pytest.mark.parametrize('outcome', [
+    'completed', 'no_work', 'unexpected_failure', 'wrong_reference', 'wrong_run', 'wrong_memory_run', 'wrong_memory_unit',
+])
+def test_release_wheel_gate_checks_cpu_and_memory_results(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str,
 ) -> None:
+    import ctypes  # noqa: PLC0415
+
     import benchset  # noqa: PLC0415
 
-    workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/release.yml').read_text()
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / '.github/workflows/release.yml').read_text(encoding='utf-8')
     match = re.search(r'CIBW_TEST_COMMAND: >-\n((?:            .+\n)+)', workflow)
     assert match is not None
     command = shlex.split(' '.join(line.strip() for line in match.group(1).splitlines()))
     assert command[:2] == ['python', '-c']
-    assert len(command) == 3
-    scores = {entry.benchmark: entry.score for entry in benchset.PI_REFERENCE_RUN.results}
+    assert command[3:] == ['{project}/scripts/check_source_install.py']
+    scores = {entry.benchmark: entry.score
+              for reference in (benchset.PI_REFERENCE_RUN, benchset.PI_MEMORY_REFERENCE_RUN)
+              for entry in reference.results}
+    visited: List[str] = []
 
-    def run(name: str, **_options: float) -> benchset.BenchmarkResult:
-        if outcome in ('completed', 'wrong_reference', 'wrong_run'):
-            result = benchset.BenchmarkResult(name, status='completed', score=scores[name], pi_equivalent=1.0)
-            if outcome == 'wrong_reference':
-                result = replace(result, reference_machine=replace(result.reference_machine))
-            elif outcome == 'wrong_run':
-                result = replace(result, reference_run=replace(result.reference_run))
-            return result
-        return benchset.BenchmarkResult(name, reason=(
-            'measurement window was too short to complete any work' if outcome == 'no_work' else 'worker failed'
-        ))
+    def run(name: str, **options: float) -> benchset.BenchmarkResult:
+        if name == 'unknown':
+            return benchset.BenchmarkResult(name, reason='unknown benchmark: unknown')
+        visited.append(name)
+        if outcome in ('no_work', 'unexpected_failure'):
+            return benchset.BenchmarkResult(name, reason=(
+                'measurement window was too short to complete any work' if outcome == 'no_work' else 'worker failed'
+            ))
 
-    def run_all(**options: float) -> List[benchset.BenchmarkResult]:
+        elapsed = options['measurement_seconds']
+        rate = 100 / elapsed
+        score = scores[name]
+        if name == 'memory_bandwidth':
+            score = rate * 393_216 / 1e9
+        elif name == 'memory_latency':
+            score = 1e9 / (rate * 1024)
+        ratio = scores[name] / score if name == 'memory_latency' else score / scores[name]
+        result = benchset.BenchmarkResult(
+            name, status='completed', score=score, pi_equivalent=ratio, workers=1,
+            iterations=100, elapsed_seconds=elapsed, samples=(benchset.Sample(elapsed, elapsed, 100, rate),),
+        )
+        if outcome == 'wrong_reference':
+            result = replace(result, reference_machine=replace(result.reference_machine))
+        elif outcome == 'wrong_run':
+            result = replace(result, reference_run=replace(result.reference_run))
+        elif outcome == 'wrong_memory_run' and name in benchset.MEMORY_BENCHMARKS:
+            result = replace(result, reference_run=benchset.PI_REFERENCE_RUN)
+        elif outcome == 'wrong_memory_unit' and name in benchset.MEMORY_BENCHMARKS:
+            result = replace(result, unit='iterations/s')
+        return result
+
+    def run_all(**options: float) -> benchset.SuiteResult:
         first = run('single_core', **options)
-        return [first, run('multi_core', **options)] if first.success else [first]
+        if first.success:
+            return benchset.SuiteResult((first, run('multi_core', **options)), benchset.AggregatedScores(1.0))
+        return benchset.SuiteResult((first,), benchset.AggregatedScores())
 
     monkeypatch.setattr(benchset, 'run', run)
     monkeypatch.setattr(benchset, 'run_all', run_all)
-    if outcome in ('unexpected_failure', 'wrong_reference', 'wrong_run'):
+    monkeypatch.setattr(ctypes, 'CDLL', ctypes.CDLL)
+    monkeypatch.setattr(release.sys, 'argv', ['-c', command[3].replace('{project}', str(root))])
+    monkeypatch.chdir(tmp_path)
+    if outcome in ('completed', 'no_work'):
+        exec(command[2], {})
+        assert visited[:4] == ['single_core', 'multi_core', 'memory_bandwidth', 'memory_latency']
+    else:
         with pytest.raises(AssertionError):
             exec(command[2], {})
-    else:
-        exec(command[2], {})
 
 
 @pytest.fixture

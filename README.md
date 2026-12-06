@@ -803,10 +803,11 @@ they do not enforce speed thresholds in CI.
 
 `python -m pytest tests/test_reference_artifacts.py` also builds and runs
 consumers of unpacked crates, source distributions, wheels and native ZIPs
-outside the checkout. Build the Apple package first to include its unpacked
-Swift consumer and symbol checks for both XCFramework architectures. All smoke
-measurements use short explicit windows, never the historical calibration
-warmup. The [Pi equivalent test plan](tests/pi-equivalent-plan.md) records both
+outside the checkout. The consumers exercise both memory workloads through
+Rust, C, C++, Python and both CLI entry points. Build the Apple package first
+to run the memory workloads from its unpacked Swift package and check both
+XCFramework architectures. All smoke measurements use short explicit windows.
+The [Pi equivalent test plan](tests/pi-equivalent-plan.md) records both
 rounds of independent test reviews and their deduplicated scenarios.
 
 ## Test coverage

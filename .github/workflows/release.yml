@@ -126,16 +126,8 @@ jobs:
           CIBW_ENVIRONMENT_LINUX: 'CARGO_HOME=/tmp/benchset-cargo RUSTUP_HOME=/tmp/benchset-rustup PATH=/tmp/benchset-cargo/bin:$PATH'
           CIBW_ENVIRONMENT_MACOS: 'MACOSX_DEPLOYMENT_TARGET=${{ matrix.minimum }}'
           CIBW_TEST_COMMAND: >-
-            python -c "import math; from benchset import PI_REFERENCE_MACHINE as m, PI_REFERENCE_RUN as p, run;
-            assert m.short_name == 'pi' and m.memory_bytes == 8589934592 and m.cpu_cores == 4;
-            assert p.warmup_seconds == 1248.0 and p.started_at_unix_seconds == 1792767590.517391;
-            refs = {r.benchmark: r.score for r in p.results};
-            assert refs == {'single_core': 47231.227029007096, 'multi_core': 181953.17419139884};
-            results = [run(name, warmup_seconds=0, measurement_seconds=0.05) for name in refs];
-            assert all(r.reference_machine is m and r.reference_run is p and
-            ((r.success and math.isfinite(r.pi_equivalent) and r.pi_equivalent == r.score / refs[r.benchmark]) or
-            (r.status == 'failed' and r.reason == 'measurement window was too short to complete any work'
-            and r.iterations == 0 and r.score is None and r.pi_equivalent is None)) for r in results)"
+            python -c "import runpy, sys; exec(runpy.run_path(sys.argv[1])['INSTALLED_API_CHECK'], {})"
+            "{project}/scripts/check_source_install.py"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}
