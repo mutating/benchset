@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "benchset"
-version = "0.0.9"
+version = "0.0.10"
 authors = [
   { name="Evgeniy Blinov", email="zheni-b@yandex.ru" },
 ]

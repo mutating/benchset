@@ -529,7 +529,7 @@ pinned release toolchain described under [Publishing](#publishing).
 
 ```toml
 [dependencies]
-benchset = "0.0.9"
+benchset = "0.0.10"
 # For changes from a local source checkout, use:
 # benchset = { path = "../benchset" }
 ```
@@ -701,7 +701,7 @@ the same repository. Rust is not required by the consumer.
 For a Swift manifest, add:
 
 ```swift
-.package(url: "https://github.com/mutating/benchset.git", .exact("0.0.9"))
+.package(url: "https://github.com/mutating/benchset.git", .exact("0.0.10"))
 ```
 
 Add `.product(name: "Benchset", package: "benchset")` to your target's
