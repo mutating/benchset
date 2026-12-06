@@ -13,7 +13,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, current_thread
-from time import monotonic, sleep
 from typing import Callable, Dict, List, Optional, TextIO, Tuple
 
 import pytest
@@ -35,18 +34,17 @@ from tests.helpers import mock_suite
     ('process', 'render'), ('process', 'flush'), ('process', 'separator'), ('process', 'pending'),
     ('eligible-worker', 'render'), ('eligible-worker', 'flush'), ('eligible-worker', 'separator'),
 ])
-def test_sigint_interrupts_blocked_intermediate_output(operation: str, delivery: str) -> None:  # noqa: PLR0915 — One pipe, delivery handshake and cancellation lifetime.
+def test_sigint_interrupts_blocked_intermediate_output(operation: str, delivery: str) -> None:
     """Ctrl+C interrupts every intermediate output operation before native is acknowledged.
 
-    Fill a real pipe and keep its reader open without draining it. A proxy routes
-    exactly the selected output operation into that pipe; stderr synchronizes
-    SIGINT delivery. Unbuffered child output isolates this from shutdown flushes.
+    A proxy makes the selected output operation write more than a pipe can hold.
+    Read its first byte before delivering SIGINT so the write has already entered
+    the kernel. Leave the rest unread to keep the child blocked.
     A signal pending before handler restoration must bypass stdout altogether.
     The adversarial route selects the waiting worker when its mask permits it,
-    which POSIX also allows for process-directed SIGINT. A helper waits for the
-    main thread to enter write before delivery. It observes eligibility both
-    before publication and while waiting, detecting a late block or early
-    restore without depending on the kernel choosing a particular thread.
+    which POSIX also allows for process-directed SIGINT. The helper observes
+    eligibility both before publication and while waiting, detecting a late
+    block or early restore independently of the kernel's choice of thread.
     Start the five-second cancellation bound after the helper confirms actual
     signal delivery; its startup rendezvous can itself be scheduled late. The
     helper stays non-daemon until that acknowledgement is written, so a fast
@@ -58,14 +56,8 @@ def test_sigint_interrupts_blocked_intermediate_output(operation: str, delivery:
     command_reader, command_writer = os.pipe()
     process = None
     try:
-        os.set_blocking(writer, False)
-        try:
-            while True:
-                os.write(writer, b'x' * 4096)
-        except BlockingIOError:
-            pass
-        os.set_blocking(writer, True)
         program = r'''
+import os
 import signal
 import sys
 from benchset import cli
@@ -75,7 +67,9 @@ operation = sys.argv[1]
 def blocked_write():
     sys.stderr.write('blocked\n')
     sys.stderr.flush()
-    output.write('x')
+    payload = b'x' * (4 * 1024 * 1024)
+    if os.write(output.fileno(), payload) == len(payload):
+        raise AssertionError('the test write unexpectedly fit in the pipe')
 
 class Output:
     encoding = 'utf-8'
@@ -107,7 +101,7 @@ raise SystemExit(status)
 '''
         if delivery == 'eligible-worker':
             routing = r'''
-import os, queue, threading, time
+import queue, threading
 parked, waiting = threading.Event(), []
 class Messages(queue.Queue):
     def put(self, *args, **kwargs):
@@ -124,13 +118,6 @@ def deliver():
     if not os.read(int(sys.argv[2]), 1): return
     assert parked.wait(5), 'observer never waited for acknowledgement'
     main = threading.main_thread().ident
-    deadline = time.monotonic() + 5
-    while True:
-        frame = sys._current_frames().get(main)
-        if frame and frame.f_code is blocked_write.__code__ and frame.f_lineno == blocked_write.__code__.co_firstlineno + 3:
-            break
-        assert time.monotonic() < deadline, 'main thread never entered blocked write'
-        time.sleep(.001)
     signal.pthread_kill(waiting[0] if waiting[1] else main, signal.SIGINT)
     sys.stderr.write('delivered\n')
     sys.stderr.flush()
@@ -152,7 +139,8 @@ threading.Thread(target=deliver, daemon=False).start()
             return
         assert select.select([process.stderr], [], [], CLI_PROCESS_TIMEOUT)[0], 'output operation was never reached'
         assert process.stderr.readline() == 'blocked\n'
-        wait_for_blocked_stdout(process)
+        assert select.select([reader], [], [], CLI_PROCESS_TIMEOUT)[0], 'the child did not start writing to stdout'
+        assert os.read(reader, 1) == b'x'
         if delivery == 'eligible-worker':
             os.write(command_writer, b'!')
             assert select.select([process.stderr], [], [], CLI_PROCESS_TIMEOUT)[0], 'SIGINT was never delivered'
@@ -182,24 +170,6 @@ threading.Thread(target=deliver, daemon=False).start()
 # Content checks allow slow interpreter startup on shared runners. Cancellation
 # and terminal-disconnect responsiveness retain their separate 5-second bounds.
 CLI_PROCESS_TIMEOUT = 30
-
-
-def wait_for_blocked_stdout(process: subprocess.Popen) -> None:
-    if sys.platform != 'linux':
-        return
-    # A Python frame can reach output.write before entering the kernel.
-    # The child writes one byte to stdout after reporting that it is ready.
-    syscall = Path('/proc') / str(process.pid) / 'syscall'
-    deadline = monotonic() + CLI_PROCESS_TIMEOUT
-    while monotonic() < deadline:
-        try:
-            fields = syscall.read_text(encoding='ascii').split()
-        except (FileNotFoundError, PermissionError):
-            return
-        if len(fields) > 3 and int(fields[1], 16) == 1 and int(fields[3], 16) == 1:
-            return
-        sleep(0.001)
-    pytest.fail('child never reached its blocked stdout write')
 
 
 def assert_short_cli_completed_or_no_work(
