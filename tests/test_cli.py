@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, current_thread
+from time import monotonic, sleep
 from typing import Callable, Dict, List, Optional, TextIO, Tuple
 
 import pytest
@@ -151,6 +152,7 @@ threading.Thread(target=deliver, daemon=False).start()
             return
         assert select.select([process.stderr], [], [], CLI_PROCESS_TIMEOUT)[0], 'output operation was never reached'
         assert process.stderr.readline() == 'blocked\n'
+        wait_for_blocked_stdout(process)
         if delivery == 'eligible-worker':
             os.write(command_writer, b'!')
             assert select.select([process.stderr], [], [], CLI_PROCESS_TIMEOUT)[0], 'SIGINT was never delivered'
@@ -180,6 +182,24 @@ threading.Thread(target=deliver, daemon=False).start()
 # Content checks allow slow interpreter startup on shared runners. Cancellation
 # and terminal-disconnect responsiveness retain their separate 5-second bounds.
 CLI_PROCESS_TIMEOUT = 30
+
+
+def wait_for_blocked_stdout(process: subprocess.Popen) -> None:
+    if sys.platform != 'linux':
+        return
+    # A Python frame can reach output.write before entering the kernel.
+    # The child writes one byte to stdout after reporting that it is ready.
+    syscall = Path('/proc') / str(process.pid) / 'syscall'
+    deadline = monotonic() + CLI_PROCESS_TIMEOUT
+    while monotonic() < deadline:
+        try:
+            fields = syscall.read_text(encoding='ascii').split()
+        except (FileNotFoundError, PermissionError):
+            return
+        if len(fields) > 3 and int(fields[1], 16) == 1 and int(fields[3], 16) == 1:
+            return
+        sleep(0.001)
+    pytest.fail('child never reached its blocked stdout write')
 
 
 def assert_short_cli_completed_or_no_work(
