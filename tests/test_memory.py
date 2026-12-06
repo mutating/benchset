@@ -81,7 +81,7 @@ def test_memory_defaults_respect_fields_a_subclass_controls() -> None:
     custom_reference = replace(PI_REFERENCE_RUN, warmup_seconds=1.0)
 
     @dataclass(frozen=True)
-    class CustomResult(BenchmarkResult):
+    class CustomResult(BenchmarkResult):  # type: ignore[override]  # init=False removes unit from __replace__.
         unit: str = field(default='words/s', init=False)
         reference_run: ReferenceRun = custom_reference
 
@@ -221,7 +221,7 @@ def test_subclass_can_declare_its_benchmark_and_keep_explicit_metadata() -> None
     assert explicit.reference_run is PI_REFERENCE_RUN
 
     @dataclass(frozen=True)
-    class BandwidthResult(BenchmarkResult):
+    class BandwidthResult(BenchmarkResult):  # type: ignore[override]  # init=False removes benchmark from __replace__.
         benchmark: str = field(default_factory=lambda: 'memory_bandwidth', init=False)
 
     bandwidth = BandwidthResult(unit='batches/s', reference_run=PI_MEMORY_REFERENCE_RUN)
@@ -269,7 +269,7 @@ def test_slotted_dataclass_subclass_can_defer_benchmark_assignment() -> None:
         pytest.skip('dataclass slots require Python 3.10 or newer')
 
     @dataclass(frozen=True, slots=True)
-    class DraftResult(BenchmarkResult):
+    class DraftResult(BenchmarkResult):  # type: ignore[override]  # init=False removes benchmark from __replace__.
         benchmark: str = field(init=False, repr=False, compare=False)
 
     draft = DraftResult(score=100.0, status='completed')
