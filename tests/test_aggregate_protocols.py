@@ -5,7 +5,14 @@ from typing import Any, Callable, List, Optional, Tuple, Type
 
 import pytest
 
-from benchset import BenchmarkResult, BenchmarkRunner, SuiteResult, _native
+from benchset import (
+    BENCHMARKS,
+    MEMORY_BENCHMARKS,
+    BenchmarkResult,
+    BenchmarkRunner,
+    SuiteResult,
+    _native,
+)
 
 
 def ratio(
@@ -189,7 +196,7 @@ def test_runner_name_comparisons_keep_validation_and_execution_order(matches: bo
     runner = BenchmarkRunner()
     result = runner.run(Name('multi_core'), warmup_seconds=0, measurement_seconds=0.01,
                         on_progress=lambda _progress: runner.cancel())
-    assert calls == (['single_core', 'single_core'] if matches else ['single_core', 'multi_core'])
+    assert calls == (['single_core', 'single_core'] if matches else [*BENCHMARKS, *MEMORY_BENCHMARKS])
     assert result.status == ('cancelled' if matches else 'failed')
     if matches:
         assert result.workers == 1

@@ -171,7 +171,11 @@ def test_unknown_core_name_operands_are_forwarded_without_catalog_substitution(
         return 1
 
     native = _native.Native.__new__(_native.Native)
-    cast(Any, native).lib = SimpleNamespace(benchset_benchmark_match=match, benchset_aggregate_read=calculate)
+    cast(Any, native).lib = SimpleNamespace(
+        benchset_benchmark_match=match,
+        benchset_benchmark_match_catalog=lambda callback, user: match(callback, user, 0),
+        benchset_aggregate_read=calculate,
+    )
     if factory == 'aggregate':
         monkeypatch.setattr(_native, 'Native', lambda: native)
         assert SuiteResult.from_results((BenchmarkResult(Name('host name')),)).aggregated_scores.pi_equivalent is None

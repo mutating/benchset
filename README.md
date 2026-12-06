@@ -1,8 +1,7 @@
 ![logo](https://raw.githubusercontent.com/mutating/benchset/develop/docs/assets/logo_1.svg)
 
-Sustained scalar CPU throughput, with an embeddable Rust core, a public C ABI,
-a Python library, a CLI, and a macOS Swift package. No Python interpreter is
-needed by applications embedding the native library.
+Sustained CPU and memory benchmarks with an embeddable Rust core, a public C
+ABI, a Python library, a CLI, and a macOS Swift package.
 
 Rust is the single source of benchmark behavior: workloads, timing, validation,
 suite order and early stopping, scores and aggregation all live in the native
@@ -16,7 +15,7 @@ definitions; it is a generated data snapshot, not a second implementation.
 This keeps imports, metadata inspection and CLI help available without loading
 the native library. Update Rust sources rather than editing that snapshot.
 
-The initial suite contains **`single_core`** (one computational worker) and
+The CPU suite contains **`single_core`** (one computational worker) and
 **`multi_core`** (all available computational workers). Both execute the same
 fixed mixed workload and return a score in **completed iterations per second**.
 Higher is faster. Each completed result also includes a **Pi equivalent**:
@@ -28,6 +27,11 @@ the geometric mean of the individual Pi equivalents, with equal weights.
 See [Full-suite score](#full-suite-score) for the formula, availability rules
 and the field to read in each interface.
 
+**`memory_bandwidth`** measures sequential memory bandwidth in GB/s, and
+**`memory_latency`** measures dependent memory access in ns/access. Select
+either one by name. [Memory benchmarks](#memory-benchmarks) describes their
+working sets and Pi equivalents.
+
 This README describes the current source tree. For changes not yet published,
 use `pip install .` or the local Rust/Swift dependencies described below.
 
@@ -38,6 +42,8 @@ pip install benchset
 benchset
 benchset --bench single_core
 benchset --bench multi_core --warmup 120 --duration 60
+benchset --bench memory_bandwidth
+benchset --bench memory_latency
 python -m benchset --warmup 0 --duration 1
 ```
 
@@ -55,7 +61,7 @@ these build tools.
 
 | CLI option | Default | Meaning |
 |---|---:|---|
-| `--bench` | all | `all`, `single_core` or `multi_core`; `all` runs both in this order |
+| `--bench` | all | `all` runs the CPU suite in order. Any of the four benchmarks can be selected by name. |
 | `--warmup` | 120 | Seconds of continuous workload excluded from the score; zero is allowed |
 | `--duration` | 60 | Seconds of measurement after warmup; must be positive |
 | `-h`, `--help` | | Show options, defaults, examples and Pi equivalent interpretation |
@@ -100,7 +106,7 @@ An unavailable multiplier is displayed as `—` (`-` in the fallback format).
 
 ## Full-suite score
 
-Run the complete suite to obtain its overall score:
+Run the complete CPU suite to obtain its overall score:
 
 | Interface | Run the suite | Read the Full Pi equivalent |
 |---|---|---|
@@ -295,8 +301,40 @@ single-core score.
 Normal release compiler optimization is enabled. There is no `target-cpu=native`,
 inline assembly, manual SIMD, hardware cryptography or CPU-specific dispatch.
 The dependent operations prevent the main loops from becoming independent
-vector workloads. Floating-point, SIMD, GPU, disk and network benchmarks are
-outside this initial suite. Memory capacity is not measured.
+vector workloads.
+
+## Memory benchmarks
+
+`memory_bandwidth` streams through three `u64` arrays totaling **192 MiB**
+across workers. The runner divides the arrays into disjoint blocks among
+available workers, up to 512. Each iteration processes one block of 16,384
+elements, reading two words and writing their wrapping sum per element. The
+score is the rate of those logical reads and writes in decimal **GB/s**
+(393,216 bytes per iteration).
+
+`memory_latency` uses one worker to follow a shuffled cycle of indices at
+64-byte intervals in a **128 MiB** table. Each access determines the next index.
+One iteration completes 1,024 dependent reads. The score is mean elapsed
+nanoseconds per read, in **ns/access**.
+
+These scores describe the fixed access patterns and working sets. How much
+traffic reaches DRAM depends on the private and shared caches. With multiple
+bandwidth workers, each worker's portion of the 192 MiB can fit in a private
+cache. The score counts logical reads and writes at the reported worker count.
+Latency includes address translation and the time spent following the chain.
+Both benchmarks allocate and initialize their arrays before warmup and use
+the same timing, sampling and cancellation API as the CPU benchmarks.
+
+Select them with Python `run('memory_bandwidth', ...)` or
+`run('memory_latency', ...)`, Rust `Benchmark::MemoryBandwidth` or
+`Benchmark::MemoryLatency`, Swift `.memoryBandwidth` or `.memoryLatency`,
+and C `BENCHSET_MEMORY_BANDWIDTH` or `BENCHSET_MEMORY_LATENCY`. Python and
+Rust expose the pair as `MEMORY_BENCHMARKS`. The CPU suite and its
+`Full Pi equivalent` use `BENCHMARKS` in order.
+
+Memory bandwidth divides measured GB/s by the Pi's GB/s. Memory latency
+divides the Pi's ns/access by the measured ns/access. A Pi equivalent above
+1.0 therefore indicates faster performance in either test.
 
 ## Timing and result interpretation
 
@@ -313,11 +351,21 @@ of process-available parallelism; its documented limitations include Windows
 processor groups above 64 logical CPUs and some affinity/quota configurations.
 The library does not reserve cores or model sharing between isolates.
 
-The primary score is `iterations / elapsed_seconds`, using monotonic wall time
-after warmup. Workers publish counters in batches of eight iterations; a final
+The CPU score is `iterations / elapsed_seconds`, using monotonic wall time
+after warmup. Workers publish counters in batches of eight iterations. A final
 batch can slightly extend the requested interval. The actual measured duration
 is included and used as the denominator. Worker setup and teardown are excluded.
 Cancellation is checked between batches; completion waits for active workers.
+
+For memory benchmarks, the measurement window starts after all workers finish
+their warmup batches. The elapsed time extends to the later of the measurement
+deadline and the last measured batch's completion. A cancellation before the
+deadline uses the first cancellation request as the end of the window and
+includes any measured batches still in flight. Progress and sampling share
+a timestamp for the counter snapshot. The coordinator skips a snapshot if
+it takes longer than the 10 ms polling interval or crosses the phase deadline.
+A final interval shorter than one second is merged into the preceding interval
+when one exists, so a single batch does not dominate the stability estimate.
 
 The immutable Python result contains:
 
@@ -325,19 +373,19 @@ The immutable Python result contains:
 |---|---|
 | `benchmark`, `version` | Name and benchmark/library version |
 | `status`, `success`, `reason` | `completed`, `cancelled` or `failed`; explanation on failure |
-| `score`, `unit` | Iterations/s; `score=None` unless completed |
-| `pi_equivalent` | Double-precision `score / reference_score` for this benchmark; `None` unless completed |
+| `score`, `unit` | `iterations/s`, `GB/s` or `ns/access` by benchmark. Completed results have a score. |
+| `pi_equivalent` | Double-precision throughput ratio to the Pi, or Pi latency divided by measured latency |
 | `reference_machine`, `reference_run` | Calibration machine and series, present for every result status |
 | `workers` | Number of computational workers |
 | `warmup_seconds`, `measurement_seconds` | Requested windows |
 | `elapsed_seconds`, `iterations` | Actual measured wall time and completed work |
 | `checksum` | XOR of final per-worker checksums; diagnostic, not a score |
-| `samples` | Approximately one-second intervals plus the final partial interval |
+| `samples` | Measurement intervals of approximately one second, with the final interval handled as described above |
 | `variation_percent`, `unstable` | Time-weighted coefficient of variation, and whether it exceeds 10% |
 
 Each sample stores cumulative measured elapsed time, interval duration,
-interval iterations and iterations/s. Variation is `None` with fewer than two
-samples. It reports within-run variability, not repeat-to-repeat accuracy.
+interval iterations and iterations/s. Variation measures the within-run
+spread of the sample iteration rates and requires at least two samples.
 An unstable run retains its score and completed status; the consumer decides
 whether to use it. Cancellation/failure can retain partial diagnostics but
 never produces a usable score or Pi equivalent. An unstable completed run
@@ -361,19 +409,25 @@ The public names are:
 | Python | `result.pi_equivalent: Optional[float]` | `result.reference_machine: ReferenceMachine` | `result.reference_run: ReferenceRun` |
 | Rust | `result.pi_equivalent: Option<f64>` | `result.reference_machine: &'static ReferenceMachine` | `result.reference_run: &'static ReferenceRun` |
 | Swift | `result.piEquivalent: Double?` | `result.referenceMachine: ReferenceMachine` | `result.referenceRun: ReferenceRun` |
-| C / C++ V3 | `result.base.pi_equivalent`, when `result.base.has_pi_equivalent != 0` | `result.reference_machine` | `result.reference_run` + `benchset_reference_result` |
+| C / C++ V3 | `result.base.pi_equivalent`, when `result.base.has_pi_equivalent != 0` | `result.reference_machine` | `result.reference_run` + `benchset_reference_result_for` |
 
-Every returned result carries these calibration records, including completed,
-unstable, failed, cancelled, busy and validation-error results. They describe
-the same fixed Pi reference for both workloads. Python fields default to the
-existing globals (`result.reference_machine is PI_REFERENCE_MACHINE` and
-`result.reference_run is PI_REFERENCE_RUN`); the new fields follow all previous
-constructor arguments. `dataclasses.asdict(result)` includes both records as
+Every returned result carries the reference machine and the calibration series
+for its workload, including unsuccessful results. CPU results use
+`PI_REFERENCE_RUN` / Swift `piReferenceRun`, and memory results use
+`PI_MEMORY_REFERENCE_RUN` / Swift `piMemoryReferenceRun`.
+For Python records built with the base `BenchmarkResult` initializer, omitted
+memory metadata follows the benchmark name. Dataclass subclasses that generate
+their own initializer use their declared field defaults. Supply `unit` and
+`reference_run=PI_MEMORY_REFERENCE_RUN` when constructing a memory record with
+one of those initializers.
+`dataclasses.asdict(result)` includes both records as
 nested data with numeric `started_at_unix_seconds`. Rust fields borrow the
 public statics. Swift computed properties return the global structs with ordinary
 value semantics. The globals
-remain available without running a benchmark; C also retains its handle-free
-`benchset_reference_machine` and `benchset_reference_run` getters.
+remain available without running a benchmark. C uses the handle-free
+`benchset_reference_run_for` and `benchset_reference_result_for` getters to
+select a series by benchmark ID, and `benchset_benchmark_unit` for its unit.
+The unqualified run and result getters select the CPU series.
 
 Rust callers that construct `BenchmarkResult` with a struct literal must add
 the new `pi_equivalent`, `reference_machine` and `reference_run` fields. This
@@ -420,9 +474,8 @@ fields are:
 - `ReferenceRun`: `started_at_unix_seconds`, `start_temperature_c`,
   `end_temperature_c`, `warmup_seconds` and `results`. Temperatures are in
   Celsius; the warmup is in seconds before **each** reference measurement.
-- `ReferenceBenchmarkResult`: `benchmark` and `score` (iterations/s).
-  `results` contains two pooled entries, one per benchmark, rather than six
-  separate repeats.
+- `ReferenceBenchmarkResult`: `benchmark` and `score` in that benchmark's
+  primary unit. `results` contains one pooled entry per workload in the series.
 
 Swift uses camelCase fields, such as `shortName`, `startedAtUnixSeconds` and
 `startTemperatureC`. Python additionally offers the timezone-aware UTC
@@ -441,6 +494,22 @@ accepted a documented stable idle plateau. Ratios describe these workloads
 and this reference configuration. The library reads these fixed values
 locally; it does not connect to the Pi, query sensors or require the original
 experiment directory.
+
+### Memory reference
+
+The memory series ran on the Raspberry Pi 5 at `pi-2.local` on December 6,
+2026. It used a release `aarch64-unknown-linux-gnu` shared library built for
+the glibc 2.17 baseline of the published ARM64 Linux packages. Each benchmark
+had three 60-second measurements, each following a 120-second warmup. The
+reference uses pooled work and actual elapsed time across those measurements.
+
+| Benchmark | Workers | Pi 5 reference |
+|---|---:|---:|
+| `memory_bandwidth` | 4 | 4.120941 GB/s |
+| `memory_latency` | 1 | 103.550973 ns/access |
+
+The [calibration record](native/reference-calibration.json) contains
+full-precision scores, per-run counters, timing and provenance.
 
 The only editable package version is `[project].version` in `pyproject.toml`.
 The version values in `Cargo.toml`, the package's `Cargo.lock` entry and the
@@ -576,8 +645,8 @@ benchset_suite_free(suite_handle);
 ```
 
 The C ABI version remains 1. The additive, size-checked
-`benchset_reference_machine`, `benchset_reference_run` and indexed
-`benchset_reference_result` getters need no handle. Their
+`benchset_reference_machine`, `benchset_reference_run_for` and indexed
+`benchset_reference_result_for` getters need no handle. Their
 immutable strings remain valid for the loaded library's lifetime. Pass the
 exact output structure size to these getters, `benchset_result_v2` and
 `benchset_result_v3`;
@@ -602,9 +671,15 @@ the supported 64-bit platforms.
 
 The C metadata types are `BenchsetReferenceMachine`, `BenchsetReferenceRun`
 and `BenchsetReferenceBenchmarkResult`. `BenchsetReferenceRun.result_count`
-replaces the Rust/Python/Swift `results` collection: retrieve each entry with
-`benchset_reference_result(index, &entry, sizeof(entry))`, using zero-based
-indices smaller than `result_count`.
+gives the length of the series. Retrieve its entries with
+`benchset_reference_result_for(result.base.base.benchmark, index, &entry, sizeof(entry))`.
+Indices are zero-based. The unqualified reference run and result getters read
+the CPU series.
+
+Use `benchset_benchmark_id` for UTF-8 names or `benchset_benchmark_match_catalog`
+for a caller-supplied comparison. Either lookup returns the ID to use in
+`BenchsetConfig`. `benchset_benchmark_match` handles the CPU suite and falls back
+to `multi_core` in execution mode.
 
 When statically linking Rust into a foreign application, system libraries may
 also be required. Obtain their list with

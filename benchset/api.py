@@ -6,6 +6,7 @@ from threading import RLock, current_thread, main_thread
 from types import FrameType
 from typing import Callable, Optional, Tuple, TypeVar, Union, cast
 
+from benchset._metadata import MEMORY_BENCHMARK_IDS
 from benchset._native import (
     Native,
     _HostComparisonError,
@@ -20,6 +21,8 @@ from benchset.models import (
     BenchmarkResult,
     Progress,
     SuiteResult,
+    _result_name,
+    _score_metadata,
 )
 
 _HostValue = TypeVar('_HostValue')
@@ -102,6 +105,7 @@ class BenchmarkRunner:
         if not isinstance(benchmark, str):
             raise TypeError('benchmark must be a string')
         name = benchmark
+        result_name = name
         failure = BenchmarkResult(
             benchmark=name,
             warmup_seconds=warmup_seconds,
@@ -114,7 +118,8 @@ class BenchmarkRunner:
         owner = _RunState()
 
         def failed(reason: str) -> Union[BenchmarkResult, SuiteResult]:
-            result = replace(failure, reason=reason)
+            unit, reference_run = _score_metadata(result_name)
+            result = replace(failure, benchmark=result_name, reason=reason, unit=unit, reference_run=reference_run)
             if suite and on_result is not None:
                 on_result(result)
             return SuiteResult((result,), AggregatedScores()) if suite else result
@@ -178,11 +183,12 @@ class BenchmarkRunner:
                     if self._active is owner:
                         # Caller operators preceded runner ownership before native validation.
                         self._active = None
-                reason = caller_operation(
-                    lambda: (native.validation_error(name, warmup_seconds, measurement_seconds)
-                             if type(name) is str else
-                             native.validation_error(name, warmup_seconds, measurement_seconds, wrap_host=True)),
+                benchmark_id, reason = caller_operation(
+                    lambda: native.validate_benchmark(
+                        name, warmup_seconds, measurement_seconds, wrap_host=type(name) is not str,
+                    ),
                 )
+                result_name = _result_name(name, benchmark_id)
                 if reason is not None:
                     return failed(reason)
                 acquire_signals()
@@ -202,8 +208,10 @@ class BenchmarkRunner:
                 if suite:
                     return native.execute_suite(handle, warmup_seconds, measurement_seconds,
                                                 on_progress, completed, convert_windows)
+                # Use the resolved name for memory aliases without replaying their comparisons.
+                execution_name = result_name if benchmark_id in MEMORY_BENCHMARK_IDS else name
                 return native.execute(
-                    handle, name, warmup_seconds, measurement_seconds, on_progress,
+                    handle, execution_name, warmup_seconds, measurement_seconds, on_progress,
                 )
             except (OSError, RuntimeError, OverflowError) as error:
                 host_failed = False

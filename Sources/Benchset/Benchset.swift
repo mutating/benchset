@@ -4,6 +4,10 @@ import Foundation
 public enum Benchmark: UInt32 {
     case singleCore = 1
     case multiCore = 2
+    case memoryBandwidth = 3
+    case memoryLatency = 4
+
+    public var unit: String { String(cString: benchset_benchmark_unit(rawValue)) }
 }
 
 public struct ReferenceMachine {
@@ -17,7 +21,7 @@ public struct ReferenceMachine {
     public let cpuCores: UInt32
 }
 
-/// One benchmark's sustained iterations/s, pooled across three reference repeats.
+/// One benchmark's pooled score, in that benchmark's primary unit.
 public struct ReferenceBenchmarkResult {
     public let benchmark: String
     public let score: Double
@@ -41,6 +45,7 @@ public struct ReferenceRun {
 private let piReference = try! loadReference(using: .live)
 public let piReferenceMachine: ReferenceMachine = piReference.machine
 public let piReferenceRun: ReferenceRun = piReference.run
+public let piMemoryReferenceRun: ReferenceRun = try! loadReference(using: .series(for: .memoryBandwidth)).run
 
 private let nativeDefaults = loadDefaults(using: .live)
 public let defaultWarmupSeconds = nativeDefaults.warmup_seconds
@@ -68,7 +73,7 @@ public struct BenchmarkResult {
     public let status: UInt32
     public let reason: String?
     public let score: Double?
-    public var unit: String { "iterations/s" }
+    public var unit: String { benchmark.unit }
     public let workers: UInt32
     public let warmupSeconds: Double
     public let measurementSeconds: Double
@@ -78,12 +83,17 @@ public struct BenchmarkResult {
     public let samples: [Sample]
     public let variationPercent: Double?
     public let unstable: Bool
-    /// Score divided by the same benchmark's Pi reference score. Present for
+    /// Throughput divided by Pi throughput, or Pi latency divided by latency. Present for
     /// completed results, including unstable ones; nil after failure/cancellation.
     public let piEquivalent: Double?
     /// The shared calibration, available for every returned result status.
     public var referenceMachine: ReferenceMachine { piReferenceMachine }
-    public var referenceRun: ReferenceRun { piReferenceRun }
+    public var referenceRun: ReferenceRun {
+        switch benchmark {
+        case .singleCore, .multiCore: return piReferenceRun
+        case .memoryBandwidth, .memoryLatency: return piMemoryReferenceRun
+        }
+    }
     public var success: Bool { status == BENCHSET_COMPLETED }
 }
 
@@ -121,12 +131,16 @@ internal struct ReferenceAPI {
     var run: (UnsafeMutablePointer<BenchsetReferenceRun>, UInt32) -> Int32
     var result: (UInt64, UnsafeMutablePointer<BenchsetReferenceBenchmarkResult>, UInt32) -> Int32
 
-    static let live = ReferenceAPI(
-        abiVersion: { benchset_abi_version() },
-        machine: { benchset_reference_machine($0, $1) },
-        run: { benchset_reference_run($0, $1) },
-        result: { benchset_reference_result($0, $1, $2) }
-    )
+    static let live = series(for: .singleCore)
+
+    static func series(for benchmark: Benchmark) -> ReferenceAPI {
+        ReferenceAPI(
+            abiVersion: { benchset_abi_version() },
+            machine: { benchset_reference_machine($0, $1) },
+            run: { benchset_reference_run_for(benchmark.rawValue, $0, $1) },
+            result: { benchset_reference_result_for(benchmark.rawValue, $0, $1, $2) }
+        )
+    }
 }
 
 internal func loadReference(using native: ReferenceAPI) throws -> (machine: ReferenceMachine, run: ReferenceRun) {

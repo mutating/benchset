@@ -10,6 +10,10 @@ class BenchmarkData(TypedDict):
     name: str
 
 
+class MemoryBenchmarkData(BenchmarkData):
+    unit: str
+
+
 class ReferenceMachineData(TypedDict):
     name: str
     short_name: str
@@ -35,15 +39,20 @@ class ReferenceRunData(TypedDict):
 
 class Metadata(TypedDict):
     benchmarks: List[BenchmarkData]
+    memory_benchmarks: List[MemoryBenchmarkData]
     default_warmup_seconds: float
     default_measurement_seconds: float
     reference_machine: ReferenceMachineData
     reference_run: ReferenceRunData
+    memory_reference_run: ReferenceRunData
 
 
 _data = cast(bytes, get_data('benchset', '_metadata.json'))
 DATA = cast(Metadata, json.loads(_data.decode('utf-8')))
-_NAMES = {item['name']: item['name'] for item in DATA['benchmarks']}
+_catalog = [*DATA['benchmarks'], *DATA['memory_benchmarks']]
+BENCHMARK_NAMES = {item['id']: item['name'] for item in _catalog}
+MEMORY_BENCHMARK_IDS = frozenset(item['id'] for item in DATA['memory_benchmarks'])
+_NAMES = {item['name']: item['name'] for item in _catalog}
 
 
 def canonical_name(value: bytes) -> str:

@@ -20,7 +20,7 @@ from typing import (
     cast,
 )
 
-from benchset._metadata import DATA, canonical_name
+from benchset._metadata import BENCHMARK_NAMES, canonical_name
 from benchset._signal_state import (
     _direct_error,
     _get_signal,
@@ -37,6 +37,8 @@ from benchset.models import (
     Sample,
     SuiteResult,
     __version__,
+    _result_name,
+    _score_metadata,
 )
 
 ABI_VERSION = 1
@@ -349,6 +351,7 @@ class Native:
             'benchset_free': ([ctypes.c_void_p], None),
             'benchset_benchmark_id': ([ctypes.c_char_p, ctypes.c_uint64], ctypes.c_uint32),
             'benchset_benchmark_match': ([NameMatcher, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32),
+            'benchset_benchmark_match_catalog': ([NameMatcher, ctypes.c_void_p], ctypes.c_uint32),
             'benchset_duration_error': ([ctypes.c_double, ctypes.c_double], ctypes.c_uint32),
             'benchset_validation_error': ([ctypes.c_uint32, ctypes.c_double, ctypes.c_double], ctypes.c_uint32),
             'benchset_validation_message': ([ctypes.c_uint32, ctypes.c_uint32], ctypes.c_char_p),
@@ -418,7 +421,9 @@ class Native:
                 return -1
 
         try:
-            value = self.lib.benchset_benchmark_match(NameMatcher(matches), None, execution)
+            callback = NameMatcher(matches)
+            value = (self.lib.benchset_benchmark_match(callback, None, True) if execution
+                     else self.lib.benchset_benchmark_match_catalog(callback, None))
             if errors:
                 if wrap_host:
                     raise _HostComparisonError(errors[0])
@@ -430,18 +435,23 @@ class Native:
     def validation_error(
         self, benchmark: str, warmup: float, measurement: float, *, wrap_host: bool = False,
     ) -> Optional[str]:
-        code = self.lib.benchset_validation_error(self.benchmark_id(benchmark, wrap_host=wrap_host),
-                                                self.double(warmup), self.double(measurement))
+        return self.validate_benchmark(benchmark, warmup, measurement, wrap_host=wrap_host)[1]
+
+    def validate_benchmark(
+        self, benchmark: str, warmup: float, measurement: float, *, wrap_host: bool = False,
+    ) -> Tuple[int, Optional[str]]:
+        benchmark_id = self.benchmark_id(benchmark, wrap_host=wrap_host)
+        code = self.lib.benchset_validation_error(benchmark_id, self.double(warmup), self.double(measurement))
         if not code:
-            return None
+            return benchmark_id, None
         reason = str(self.lib.benchset_validation_message(code, 0).decode('utf-8'))
         if code != 1:
-            return reason
+            return benchmark_id, reason
         try:
             reason = reason + ': ' + benchmark
             if not issubclass(type(reason), str):
                 raise TypeError('benchmark diagnostic must be a string')
-            return reason
+            return benchmark_id, reason
         except BaseException as error:
             if wrap_host:
                 raise _HostComparisonError(error) from None
@@ -496,21 +506,25 @@ class Native:
                 message = f'progress callback failed: {type(errors[0]).__name__}: {errors[0]}'
             except BaseException:  # noqa: BLE001 — User exception formatters can fail too.
                 message = f'progress callback failed: {type(errors[0]).__name__}'
+        unit, reference_run = _score_metadata(BENCHMARK_NAMES.get(value.benchmark, benchmark))
         return BenchmarkResult(
             benchmark=benchmark, status=status, reason=message,
-            score=value.score if status == 'completed' else None, workers=value.workers,
+            score=value.score if status == 'completed' else None, unit=unit, workers=value.workers,
             warmup_seconds=value.warmup_seconds, measurement_seconds=value.measurement_seconds,
             elapsed_seconds=value.elapsed_seconds, iterations=value.iterations, checksum=value.checksum,
             samples=tuple(samples), variation_percent=value.variation_percent if value.has_variation else None,
             unstable=bool(value.unstable),
             pi_equivalent=value.pi_equivalent if status == 'completed' and value.has_pi_equivalent else None,
+            reference_run=reference_run,
         )
 
     def execute(
         self, handle: int, benchmark: str, warmup_seconds: float, measurement_seconds: float,
         on_progress: Optional[Callable[[Progress], None]],
     ) -> BenchmarkResult:
-        config = self.config(self.benchmark_id(benchmark, execution=True), warmup_seconds, measurement_seconds)
+        benchmark_id = self.benchmark_id(benchmark, execution=True)
+        config = self.config(benchmark_id, warmup_seconds, measurement_seconds)
+        benchmark = _result_name(benchmark, benchmark_id)
         errors: List[BaseException] = []
 
         def callback(pointer: ctypes.POINTER(CProgress), _user: object) -> None:  # type: ignore[valid-type]
@@ -536,7 +550,7 @@ class Native:
         convert_windows: Optional[Callable[[], Tuple[float, float]]] = None,
     ) -> SuiteResult:
         config = self.config(0, warmup_seconds, measurement_seconds)
-        names = {item['id']: item['name'] for item in DATA['benchmarks']}
+        names = BENCHMARK_NAMES
         results: List[BenchmarkResult] = []
         errors: List[BaseException] = []
         failures: List[BaseException] = []

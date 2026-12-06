@@ -400,6 +400,30 @@ def test_real_entrypoints_accept_selection_order_numeric_forms_and_redirected_ou
     assert_short_cli_completed_or_no_work(result, names, float(warmup))
 
 
+@pytest.mark.parametrize(('benchmark', 'unit'), [
+    ('memory_bandwidth', 'GB/s'), ('memory_latency', 'ns/access'),
+])
+def test_real_entrypoints_report_memory_benchmarks(
+    invocation: Tuple[List[str], Dict[str, str]], benchmark: str, unit: str,
+) -> None:
+    command, environment = invocation
+    result = subprocess.run([*command, '--bench', benchmark, '--warmup', '0', '--duration', '0.2'],
+                            env=environment, capture_output=True, encoding='utf-8', check=False,
+                            timeout=CLI_PROCESS_TIMEOUT)
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr
+    assert 'Full Pi equivalent' not in result.stdout
+    metadata, samples = result.stdout.split('Samples:\n')
+    fields = {key.strip(): value for key, value in (line.split(' : ', 1) for line in metadata.splitlines())}
+    assert fields['Benchmark'] == benchmark
+    assert fields['Status'] == 'completed'
+    assert fields['Unit'] == unit
+    assert float(fields['Score'].replace(',', '')) > 0
+    assert int(fields['Iterations'].replace(',', '')) > 0
+    assert float(fields['Pi equivalent'].split()[0]) > 0
+    assert 'iterations/s' in samples.splitlines()[0]
+
+
 def test_defaults_repeated_options_and_environment_independence(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -458,9 +482,10 @@ def test_cli_help_keeps_explanations_and_copyable_examples_on_separate_lines(
     assert not captured.err
     paragraphs = captured.out.strip().split('\n\n')
     assert paragraphs[0].startswith('usage: benchset ')
-    assert paragraphs[1] == 'Sustained scalar CPU throughput and speed relative to Raspberry Pi 5.'
+    assert paragraphs[1] == 'Sustained CPU and memory performance relative to Raspberry Pi 5.'
     assert paragraphs[-2].splitlines() == [
         'Higher iterations/s is faster. Pi equivalent: 0.5 = half the Pi speed; 2 = twice.',
+        'Higher GB/s and lower ns/access are faster in the memory benchmarks.',
         'With no options, runs single_core then multi_core (about 6 minutes total).',
         'Ctrl+C cancels the run.',
         'Exit codes: 0 success, 1 failed, 2 invalid arguments, 130 cancelled.',
@@ -473,7 +498,7 @@ def test_cli_help_keeps_explanations_and_copyable_examples_on_separate_lines(
     ]
     options = ' '.join(paragraphs[2].split())
     for entry in (
-        '--bench {all,single_core,multi_core} Benchmark to run (default: all).',
+        '--bench {all,single_core,multi_core,memory_bandwidth,memory_latency} Benchmark to run (default: all).',
         '--warmup SECONDS Warmup excluded from the score (default: 120; zero allowed).',
         '--duration SECONDS Measurement duration, must be positive (default: 60).',
     ):
@@ -1214,8 +1239,11 @@ def test_missing_stdout_still_redirects_a_broken_stderr_at_shutdown(
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX terminal signals; Windows cancellation has direct tests')
 @pytest.mark.parametrize('phase', ['warmup', 'measurement'])
+@pytest.mark.parametrize(('benchmark', 'unit'), [
+    (None, 'iterations/s'), ('memory_bandwidth', 'GB/s'), ('memory_latency', 'ns/access'),
+])
 def test_real_ctrl_c_cancels_each_phase_and_stops_the_suite(
-    invocation: Tuple[List[str], Dict[str, str]], phase: str,
+    invocation: Tuple[List[str], Dict[str, str]], phase: str, benchmark: Optional[str], unit: str,
 ) -> None:
     """Real terminal progress remains cancellable in either active phase.
 
@@ -1230,7 +1258,8 @@ def test_real_ctrl_c_cancels_each_phase_and_stops_the_suite(
     command, environment = invocation
     environment = dict(environment, PYTHONFAULTHANDLER='1')
     master, slave = pty.openpty()
-    process = subprocess.Popen([*command, '--warmup', '20' if phase == 'warmup' else '0',
+    selection = ['--bench', benchmark] if benchmark is not None else []
+    process = subprocess.Popen([*command, *selection, '--warmup', '20' if phase == 'warmup' else '0',
                                 '--duration', '20'], env=environment, stdout=slave,
                                stderr=subprocess.PIPE, encoding='utf-8')
     os.close(slave)
@@ -1250,11 +1279,18 @@ def test_real_ctrl_c_cancels_each_phase_and_stops_the_suite(
             _output, diagnostic = process.communicate(timeout=5)
             pytest.fail('CLI did not finish cancellation within five seconds:\n' + diagnostic)
         assert process.returncode == 130
-        assert 'cancelled' in errors
         assert 'Traceback' not in errors
-        assert 'multi_core' not in errors
-        assert sum(line.startswith('Pi equivalent') for line in errors.splitlines()) == 1
-        assert 'Full Pi equivalent : —' in errors
+        fields, _samples = errors.split('Samples:\n')
+        values = {key.strip(): value for key, value in (line.split(' : ', 1) for line in fields.splitlines())}
+        assert values['Benchmark'] == (benchmark or 'single_core')
+        assert values['Status'] == values['Reason'] == 'cancelled'
+        assert values['Score'] == values['Pi equivalent'] == '—'
+        assert values['Unit'] == unit
+        if benchmark is None:
+            assert 'multi_core' not in errors
+            assert 'Full Pi equivalent : —' in errors
+        else:
+            assert 'Full Pi equivalent' not in errors
     finally:
         if process.poll() is None:
             process.kill()

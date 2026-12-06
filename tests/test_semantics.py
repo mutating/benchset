@@ -290,6 +290,30 @@ def test_public_api_forwards_durations_and_callback_without_running_long_benchma
     assert backend.calls == ['create'] + ['execute'] * len(benchmarks) + ['free']
 
 
+def test_memory_alias_reaches_the_native_executor_as_a_canonical_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    comparisons: List[object] = []
+
+    class LatencyAlias(str):
+        __slots__ = ()
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            comparisons.append(other)
+            return other == 'memory_latency'
+
+    backend = ManagedNative()
+    monkeypatch.setattr(api, 'Native', lambda: backend)
+    progress: List[Progress] = []
+    result = run(LatencyAlias('latency alias'), warmup_seconds=0, measurement_seconds=0.1,
+                 on_progress=progress.append)
+    assert result.success
+    assert result.benchmark == 'memory_latency'
+    assert result.unit == 'ns/access'
+    assert [event.benchmark for event in progress] == ['memory_latency']
+    assert comparisons == ['single_core', 'multi_core', 'memory_bandwidth', 'memory_latency']
+    assert backend.calls == ['create', 'execute', 'free']
+
+
 @pytest.mark.parametrize('stage', ['init', 'create', 'execute'])
 def test_runner_cleanup_after_errors_and_reuse(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
     backend = ManagedNative()

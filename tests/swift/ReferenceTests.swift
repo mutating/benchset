@@ -129,7 +129,82 @@ func expectResultReference(_ result: BenchmarkResult) {
     #expect(run.results.map { $0.score.bitPattern } == piReferenceRun.results.map { $0.score.bitPattern })
 }
 
+private let memoryCases: [(Benchmark, String)] = [(.memoryBandwidth, "GB/s"), (.memoryLatency, "ns/access")]
+
+private func expectMemoryReference(_ result: BenchmarkResult, unit: String) {
+    let run: ReferenceRun = result.referenceRun
+    #expect(run.startedAtUnixSeconds == piMemoryReferenceRun.startedAtUnixSeconds)
+    #expect(run.warmupSeconds == piMemoryReferenceRun.warmupSeconds)
+    #expect(run.results.map { $0.benchmark } == piMemoryReferenceRun.results.map { $0.benchmark })
+    #expect(run.results.map { $0.score } == piMemoryReferenceRun.results.map { $0.score })
+    #expect(result.referenceMachine.shortName == piReferenceMachine.shortName)
+    #expect(result.unit == unit)
+}
+
 extension BenchsetTests {
+    @Test func memoryScoresUseTheMemoryCalibrationAndUnits() throws {
+        let reference = piMemoryReferenceRun
+        #expect(reference.results.map { $0.benchmark } == ["memory_bandwidth", "memory_latency"])
+        let runner = BenchmarkRunner()
+        var results: [BenchmarkResult] = []
+        for ((benchmark, unit), calibration) in zip(memoryCases, reference.results) {
+            let result = try runner.run(benchmark, warmupSeconds: 0, measurementSeconds: 0.2)
+            #expect(result.success)
+            #expect(result.benchmark == benchmark)
+            expectMemoryReference(result, unit: unit)
+            let score = try #require(result.score)
+            #expect(result.iterations > 0)
+            #expect(result.samples.reduce(0) { $0 + $1.iterations } == result.iterations)
+            let rate = Double(result.iterations) / result.elapsedSeconds
+            if benchmark == .memoryLatency {
+                #expect(result.workers == 1)
+                #expect(score == 1e9 / (rate * 1_024))
+                #expect(result.piEquivalent == calibration.score / score)
+            } else {
+                #expect(score == rate * 393_216 / 1e9)
+                #expect(result.piEquivalent == score / calibration.score)
+            }
+            results.append(result)
+        }
+        #expect(SuiteResult(results: results).aggregatedScores.piEquivalent == nil)
+    }
+
+    @Test func memoryFailureAndCancellationRetainUnitsAndCalibration() throws {
+        let runner = BenchmarkRunner()
+        for (benchmark, unit) in memoryCases {
+            let failed = try runner.run(benchmark, warmupSeconds: 0, measurementSeconds: 0)
+            #expect(failed.benchmark == benchmark && failed.status == BENCHSET_FAILED)
+            #expect(failed.reason == "durations must be finite: warmup >= 0, measurement > 0")
+            #expect(failed.score == nil && failed.piEquivalent == nil)
+            expectMemoryReference(failed, unit: unit)
+
+            for phase in [BENCHSET_WARMUP, BENCHSET_MEASUREMENT] {
+                var events: [Benchset.Progress] = []
+                let cancelled = try runner.run(benchmark, warmupSeconds: phase == BENCHSET_WARMUP ? 10 : 0,
+                                               measurementSeconds: 10) { progress in
+                    events.append(progress)
+                    if progress.phase == phase && progress.iterations > 0 { runner.cancel() }
+                }
+                #expect(cancelled.benchmark == benchmark && cancelled.status == BENCHSET_CANCELLED)
+                #expect(cancelled.reason == "cancelled")
+                #expect(cancelled.score == nil && cancelled.piEquivalent == nil)
+                expectMemoryReference(cancelled, unit: unit)
+                #expect(events.contains { $0.phase == phase && $0.iterations > 0 })
+                #expect(events.last?.phase == BENCHSET_PHASE_CANCELLED)
+                #expect(events.last?.iterations == cancelled.iterations)
+                #expect(events.last?.phaseElapsedSeconds == cancelled.elapsedSeconds)
+                #expect(cancelled.samples.reduce(0) { $0 + $1.iterations } == cancelled.iterations)
+                if phase == BENCHSET_WARMUP {
+                    #expect(cancelled.iterations == 0 && cancelled.elapsedSeconds == 0)
+                    #expect(cancelled.samples.isEmpty)
+                } else {
+                    #expect(cancelled.iterations > 0 && cancelled.elapsedSeconds > 0)
+                }
+            }
+        }
+        try expectRunnerReusable(runner)
+    }
+
     @Test func resultReferencesPreserveMemberwiseConstructionAndValueSemantics() {
         for benchmark in [Benchmark.singleCore, .multiCore] {
             for status: UInt32 in [0, 1, 2] {
