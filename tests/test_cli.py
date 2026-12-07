@@ -11,6 +11,7 @@ import sys
 import sysconfig
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from errno import EIO
 from pathlib import Path
 from threading import Event, current_thread
 from typing import Callable, Dict, List, Optional, TextIO, Tuple
@@ -1227,6 +1228,34 @@ def test_missing_stdout_still_redirects_a_broken_stderr_at_shutdown(
     assert redirects == [42]
 
 
+def _interrupt_cli(process: subprocess.Popen, master: int) -> str:
+    """Send SIGINT while consuming the child's terminal output."""
+    stop_reading = Event()
+
+    def drain_terminal() -> None:
+        while not stop_reading.is_set():
+            readable, _, _ = select.select([master], [], [], 0.05)
+            if not readable:
+                continue
+            try:
+                if not os.read(master, 4096):
+                    return
+            except OSError as error:
+                if error.errno != EIO:
+                    raise
+                return
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        drained = executor.submit(drain_terminal)
+        try:
+            process.send_signal(signal.SIGINT)
+            _output, errors = process.communicate(timeout=5)
+        finally:
+            stop_reading.set()
+        drained.result()
+    return errors
+
+
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX terminal signals; Windows cancellation has direct tests')
 @pytest.mark.parametrize('phase', ['warmup', 'measurement'])
 @pytest.mark.parametrize(('benchmark', 'unit'), [
@@ -1237,12 +1266,11 @@ def test_real_ctrl_c_cancels_each_phase_and_stops_the_suite(
 ) -> None:
     """Real terminal progress remains cancellable in either active phase.
 
-    Keep the five-second cancellation bound. A timeout requests a fatal Python
-    stack dump from the disposable child, exposing a blocked I/O or cleanup
-    thread instead of reporting an opaque process timeout on shared runners.
+    Read the terminal during the five-second cancellation window so the child
+    can finish writing its progress. On timeout, request a Python stack dump
+    from the disposable child to diagnose blocked I/O or cleanup.
     """
     import pty  # noqa: PLC0415
-    import select  # noqa: PLC0415
     import time  # noqa: PLC0415
 
     command, environment = invocation
@@ -1261,9 +1289,8 @@ def test_real_ctrl_c_cancels_each_phase_and_stops_the_suite(
             if readable:
                 observed += os.read(master, 4096)
         assert phase.encode() in observed
-        process.send_signal(signal.SIGINT)
         try:
-            _output, errors = process.communicate(timeout=5)
+            errors = _interrupt_cli(process, master)
         except subprocess.TimeoutExpired:
             process.send_signal(signal.SIGABRT)
             _output, diagnostic = process.communicate(timeout=5)
