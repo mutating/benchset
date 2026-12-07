@@ -677,7 +677,7 @@ def test_stage_pushes_only_the_prepared_tag_and_preserves_assets_on_resume(
     assert '--draft' in calls[0]
     assert '--verify-tag' in calls[0]
     assert '--generate-notes' in calls[0]
-    assert calls[0][calls[0].index('--title') + 1] == 'v0.0.1'
+    assert calls[0][calls[0].index('--title') + 1] == '0.0.1'
     assert all(not argument.endswith('source.bundle') for argument in calls[1])
     assert '--clobber' in calls[1]
     for arguments in calls:
