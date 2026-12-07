@@ -329,7 +329,8 @@ def stage(root: Path, directory: Path) -> None:
     release = github_release(metadata['repository'], tag)
     if release is None:
         subprocess.run(['gh', 'release', 'create', tag, '--repo', metadata['repository'],
-                        '--draft', '--verify-tag', '--title', tag, '--generate-notes'], check=True)
+                        '--draft', '--verify-tag', '--title', metadata['version'],
+                        '--generate-notes'], check=True)
     elif not release['draft']:
         raise ValueError('Refusing to modify a published GitHub Release')
     files = [str((directory / name).resolve()) for name in sorted(metadata['files'])]
