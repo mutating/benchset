@@ -287,7 +287,13 @@ def _store_catalog_docs(snapshot: '_DocumentedSnapshot') -> Optional[Dict[str, s
         latest = attributes.get('docs', _MISSING)
         if latest is not stored and latest is not _MISSING and latest is not None:
             return cast(Dict[str, str], latest)
-        owner = inference.owner if inference is not None else ref(snapshot, lambda _: _INFERRED_DOCS.pop(identity, None))
+        if inference is None:
+            def discard_inference(_owner: 'ReferenceType[_DocumentedSnapshot]') -> None:
+                _INFERRED_DOCS.pop(identity, None)
+
+            owner = ref(snapshot, discard_inference)
+        else:
+            owner = inference.owner
         _INFERRED_DOCS[identity] = _InferredDocs(owner, id(docs), name)
         attributes['docs'] = docs
         return docs

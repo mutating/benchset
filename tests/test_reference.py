@@ -1185,6 +1185,22 @@ def test_concurrent_first_reads_share_one_snapshot_docs_dict(
     assert second.result()['RU'] == 'Изменено читателем'
 
 
+def test_inferred_docs_cache_discards_released_snapshots() -> None:
+    snapshot = BenchmarkResult('memory_latency')
+    del vars(snapshot)['docs']
+    docs = snapshot.docs
+    identity = id(snapshot)
+    reference = weakref.ref(snapshot)
+    assert models._INFERRED_DOCS[identity].owner() is snapshot
+
+    del snapshot
+    gc.collect()
+
+    assert reference() is None
+    assert identity not in models._INFERRED_DOCS
+    assert docs == benchset.BENCHMARKS_DOCS['memory_latency']
+
+
 @dataclass(frozen=True)
 class _TaggedResult(BenchmarkResult, _SnapshotEnvelope):
     tag: str = 'result'
