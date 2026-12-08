@@ -3893,7 +3893,7 @@ def test_generated_parent_initializer_keeps_its_original_post_init_behavior() ->
 
     @dataclass(frozen=True, init=False)
     class RecordedProgress(StationProgress):
-        label: InitVar[str]
+        label: InitVar[str] = ''
 
         def __post_init__(self, label: str) -> None:
             object.__setattr__(self, 'label', label)
@@ -3901,8 +3901,9 @@ def test_generated_parent_initializer_keeps_its_original_post_init_behavior() ->
     record = RecordedProgress('multi_core', 'warmup', 1, 0., 0., 1., 0, 'aisle')
     assert record.station == 'aisle'
     assert record.docs == benchset.BENCHMARKS_DOCS['multi_core']
+    assert 'label' not in vars(record)
     record.__post_init__('operator note')
-    assert cast(Any, record).label == 'operator note'
+    assert vars(record)['label'] == 'operator note'
 
 
 def test_consumer_initializer_resolves_docs_after_normalizing_benchmark_name() -> None:
