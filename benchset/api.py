@@ -6,9 +6,10 @@ from threading import RLock, current_thread, main_thread
 from types import FrameType
 from typing import Callable, Optional, Tuple, TypeVar, Union, cast
 
-from benchset._metadata import MEMORY_BENCHMARK_IDS
+from benchset._metadata import BENCHMARK_NAMES, MEMORY_BENCHMARK_IDS, _result_name
 from benchset._native import (
     Native,
+    _BenchmarkExecutionError,
     _HostComparisonError,
     _raise_original,
     _SuiteConfigurationError,
@@ -21,8 +22,8 @@ from benchset.models import (
     BenchmarkResult,
     Progress,
     SuiteResult,
-    _result_name,
     _score_metadata,
+    _with_docs,
 )
 
 _HostValue = TypeVar('_HostValue')
@@ -106,6 +107,7 @@ class BenchmarkRunner:
             raise TypeError('benchmark must be a string')
         name = benchmark
         result_name = name
+        benchmark_rejected = False
         failure = BenchmarkResult(
             benchmark=name,
             warmup_seconds=warmup_seconds,
@@ -120,6 +122,7 @@ class BenchmarkRunner:
         def failed(reason: str) -> Union[BenchmarkResult, SuiteResult]:
             unit, reference_run = _score_metadata(result_name)
             result = replace(failure, benchmark=result_name, reason=reason, unit=unit, reference_run=reference_run)
+            _with_docs(result, known_workload=not benchmark_rejected)
             if suite and on_result is not None:
                 on_result(result)
             return SuiteResult((result,), AggregatedScores()) if suite else result
@@ -188,6 +191,7 @@ class BenchmarkRunner:
                         name, warmup_seconds, measurement_seconds, wrap_host=type(name) is not str,
                     ),
                 )
+                benchmark_rejected = benchmark_id not in BENCHMARK_NAMES
                 result_name = _result_name(name, benchmark_id)
                 if reason is not None:
                     return failed(reason)
@@ -215,6 +219,8 @@ class BenchmarkRunner:
                 )
             except (OSError, RuntimeError, OverflowError) as error:
                 host_failed = False
+                if type(error) is _BenchmarkExecutionError:
+                    result_name = error.benchmark
                 return failed(str(error))
             finally:
                 # Stop signal-driven cancellation before freeing this call's

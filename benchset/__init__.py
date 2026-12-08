@@ -1,5 +1,6 @@
 """Sustained CPU and memory benchmarks backed by Rust."""
 
+from benchset._metadata import BENCHMARKS_DOCS as BENCHMARKS_DOCS
 from benchset.api import (
     BenchmarkRunner as BenchmarkRunner,
     run as run,

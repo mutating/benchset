@@ -14,6 +14,7 @@ _Static_assert(
              default: 0),
     "aggregate signature");
 _Static_assert(sizeof(BenchsetSuiteResult) == 32, "suite layout");
+_Static_assert(sizeof(BenchsetSuiteResultV2) == 32, "documented suite layout");
 _Static_assert(offsetof(BenchsetSuiteProgress, progress) == 8, "progress layout");
 
 /** Prevent public-header narrowing from silently truncating indices at the ABI boundary. */
@@ -23,9 +24,20 @@ _Static_assert(
              default: 0),
     "suite sample indices are uint64_t");
 
-static void cancel(const BenchsetSuiteProgress *progress, void *handle) {
+typedef struct {
+    BenchsetSuiteHandle *handle;
+    const BenchsetBenchmarkDocs *docs;
+} LiveSuite;
+
+static void cancel(const BenchsetSuiteProgress *progress, void *user) {
     assert(progress->benchmark == BENCHSET_SINGLE_CORE);
-    benchset_suite_cancel((BenchsetSuiteHandle *)handle);
+    uint32_t phase = progress->progress.phase;
+    if (phase == BENCHSET_WARMUP || phase == BENCHSET_MEASUREMENT) {
+        LiveSuite *live = (LiveSuite *)user;
+        live->docs = benchset_benchmark_docs(progress->benchmark);
+        assert(live->docs && live->docs->en[0] && live->docs->ru[0]);
+        benchset_suite_cancel(live->handle);
+    }
 }
 
 /** Checks suite layout, getters and cancellation; benchmark override must leave const config unchanged. */
@@ -49,12 +61,20 @@ int main(void) {
     assert(config.benchmark == 999);
     BenchsetSuiteResult suite;
     assert(benchset_suite_result(handle, &suite, sizeof(suite)));
+    BenchsetSuiteResultV2 documented;
+    assert(benchset_suite_result_v2(handle, &documented, sizeof(documented)));
+    assert(documented.result_count == suite.result_count);
+    assert(documented.aggregated_scores.has_pi_equivalent == suite.aggregated_scores.has_pi_equivalent);
+    assert(documented.aggregated_scores.pi_equivalent == suite.aggregated_scores.pi_equivalent);
     double product = 1;
     for (uint64_t i = 0; i < suite.result_count; ++i) {
         BenchsetResultV3 result;
         assert(benchset_suite_result_at(handle, i, &result, sizeof(result)));
         assert(suite.results[i].base.pi_equivalent == result.base.pi_equivalent);
         assert(result.base.base.benchmark == i + 1);
+        assert(documented.results[i].base.base.base.benchmark == result.base.base.benchmark);
+        assert(documented.results[i].base.base.base.status == result.base.base.status);
+        assert(documented.results[i].docs == benchset_benchmark_docs(result.base.base.benchmark));
         assert(benchset_suite_reason(handle, i));
         assert(result.reference_machine && result.reference_run);
         if (result.base.base.status == BENCHSET_COMPLETED) {
@@ -76,12 +96,20 @@ int main(void) {
     benchset_suite_free(handle);
     handle = benchset_suite_create();
     assert(handle);
-    config.warmup_seconds = 10;
-    assert(benchset_run_all(handle, &config, cancel, handle) == BENCHSET_CANCELLED);
+    LiveSuite live = {handle, NULL};
+    /* Exercise a first live event in measurement, with no warmup. */
+    config.measurement_seconds = 10;
+    assert(benchset_run_all(handle, &config, cancel, &live) == BENCHSET_CANCELLED);
     assert(config.benchmark == 999);
     assert(benchset_suite_result(handle, &suite, sizeof(suite)));
     assert(suite.result_count == 1 && !suite.aggregated_scores.has_pi_equivalent);
+    assert(benchset_suite_result_v2(handle, &documented, sizeof(documented)));
+    assert(documented.result_count == 1 && !documented.aggregated_scores.has_pi_equivalent);
+    assert(documented.results[0].base.base.base.status == BENCHSET_CANCELLED);
+    const BenchsetBenchmarkDocs *retained = documented.results[0].docs;
+    assert(retained != NULL && retained == benchset_benchmark_docs(BENCHSET_SINGLE_CORE));
     benchset_suite_free(handle);
+    assert(retained == live.docs && retained->en[0] && retained->ru[0]);
     puts("C full suite smoke passed");
     return 0;
 }

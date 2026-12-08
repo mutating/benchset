@@ -137,6 +137,8 @@ pub struct BenchmarkResult {
     /// Shared calibration, available for every status and independent of this run.
     pub reference_machine: &'static ReferenceMachine,
     pub reference_run: &'static ReferenceRun,
+    /// Documentation by language, available for every result status.
+    pub docs: &'static BenchmarkDocs,
 }
 
 impl BenchmarkResult {
@@ -159,6 +161,7 @@ impl BenchmarkResult {
             pi_equivalent: None,
             reference_machine: &PI_REFERENCE_MACHINE,
             reference_run: benchmark.reference_run(),
+            docs: benchmark.docs(),
         }
     }
 }

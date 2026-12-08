@@ -14,6 +14,7 @@ from typing import Any, Callable, List, Optional, Tuple, Type
 import pytest
 
 from benchset import (
+    BENCHMARKS_DOCS,
     BenchmarkResult,
     BenchmarkRunner,
     Progress,
@@ -500,12 +501,14 @@ def test_ctypes_preserves_every_result_sample_and_progress_field(  # noqa: PLR09
     """
     native = Native()
     library = ResultLibrary(status, reason, has_variation)
+    library.value.benchmark = 1 if benchmark == 'single_core' else 2
     library.value.unstable = int(unstable)
     monkeypatch.setattr(native, 'lib', library)
     events: List[Progress] = []
     result = native.execute(123, benchmark, 0.75, 1.25, events.append)
     assert_result_references(result)
     assert result.benchmark == benchmark
+    assert result.docs == BENCHMARKS_DOCS[benchmark]
     assert result.status == ['completed', 'cancelled', 'failed'][status]
     assert result.success == (status == 0)
     assert result.reason == (reason.decode() if reason else None)
@@ -519,6 +522,7 @@ def test_ctypes_preserves_every_result_sample_and_progress_field(  # noqa: PLR09
     assert result.samples == (Sample(4.5123456789012345, 1.5, 2**64 - 1, 42.123456789012345),
                               Sample(5.5123456789012345, 2.5, 2**64 - 2, 43.123456789012345))
     assert [event.phase for event in events] == ['warmup', 'measurement', 'completed', 'cancelled', 'failed']
+    assert all(event.docs == BENCHMARKS_DOCS[benchmark] for event in events)
     assert all((p.benchmark, p.workers, p.fraction, p.phase_elapsed_seconds,
                 p.phase_duration_seconds, p.iterations) == (benchmark, 2**32 - 1, 0.12345678901234567,
                                                            1.2345678901234567, 2.345678901234567, 2**64 - 1) for p in events)

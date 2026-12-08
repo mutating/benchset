@@ -88,6 +88,7 @@ fn real_runs_account_for_work_and_progress_on_caller() {
         );
         assert_eq!(result.status, Status::Completed, "{}", result.reason);
         assert_reference_links(&result);
+        assert!(std::ptr::eq(result.docs, benchmark.docs()));
         assert_eq!(result.version, VERSION);
         assert_eq!(
             result.workers as usize,
@@ -322,6 +323,7 @@ fn memory_measurement_has_a_full_window_after_warmup() {
             |progress| events.push(progress),
         );
         assert_eq!(result.status, Status::Completed, "{}", result.reason);
+        assert!(std::ptr::eq(result.docs, benchmark.docs()));
         assert_eq!(result.warmup_seconds, 0.12);
         assert!(result.elapsed_seconds >= result.measurement_seconds);
         assert_eq!(events.last().unwrap().iterations, result.iterations);

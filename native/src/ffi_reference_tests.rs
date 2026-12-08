@@ -73,6 +73,15 @@ unsafe fn v3(handle: *const Handle) -> CResultV3 {
     guarded.out.assume_init()
 }
 
+unsafe fn v4(handle: *const Handle) -> CResultV4 {
+    let mut out = MaybeUninit::<CResultV4>::uninit();
+    assert_eq!(
+        benchset_result_v4(handle, out.as_mut_ptr(), size::<CResultV4>()),
+        1
+    );
+    out.assume_init()
+}
+
 // Only inspect bytes initialized by write_bytes; no invalid pointer is dereferenced
 // and no padding of an initialized Rust value is read.
 unsafe fn unchanged<T>(invoke: impl FnOnce(*mut T) -> i32) {
@@ -129,6 +138,9 @@ fn extended_and_metadata_c_layout_is_explicit() {
     assert_eq!(offset!(linked, base), 0);
     assert_eq!(offset!(linked, reference_machine), 104);
     assert_eq!(offset!(linked, reference_run), 112);
+    wire_layout!(CResultV4, 128, base => 0, docs => 120);
+    wire_layout!(config::CBenchmarkDocs, 16, en => 0, ru => 8);
+    wire_layout!(config::CBenchmarkDocsEntry, 32, benchmark => 0, name => 8, docs => 16);
     wire_layout!(Config, 32, abi_version => 0, struct_size => 4, benchmark => 8,
         reserved => 12, warmup_seconds => 16, measurement_seconds => 24);
     wire_layout!(CProgress, 40, phase => 0, workers => 4, fraction => 8,
@@ -493,7 +505,7 @@ fn result_v2_null_wrong_size_and_before_run_preserve_all_bytes() {
 }
 
 #[test]
-fn result_v3_null_wrong_size_and_before_run_preserve_all_bytes() {
+fn result_v3_and_v4_null_wrong_size_and_before_run_preserve_all_bytes() {
     unsafe {
         let h = Owned::new();
         for ready in [false, true] {
@@ -508,16 +520,63 @@ fn result_v3_null_wrong_size_and_before_run_preserve_all_bytes() {
                 for wrong in [0, 88, 104, 119, 121, u32::MAX] {
                     unchanged::<CResultV3>(|out| benchset_result_v3(handle, out, wrong));
                 }
+                assert_eq!(
+                    benchset_result_v4(handle, ptr::null_mut(), size::<CResultV4>()),
+                    0
+                );
+                for wrong in [size::<CResultV3>(), size::<CResultV4>() + 1, u32::MAX] {
+                    unchanged::<CResultV4>(|out| benchset_result_v4(handle, out, wrong));
+                }
             }
             unchanged::<CResultV3>(|out| benchset_result_v3(ptr::null(), out, size::<CResultV3>()));
+            unchanged::<CResultV4>(|out| benchset_result_v4(ptr::null(), out, size::<CResultV4>()));
             if ready {
                 let result = v3(h.0);
                 assert_eq!(result.base.base.status, Status::Failed as u32);
                 assert_eq!(result.base.has_pi_equivalent, 0);
                 assert_reference_views(result.reference_machine, result.reference_run);
+                let documented = v4(h.0);
+                assert_same_v3(&result, &documented.base);
+                assert!(
+                    documented.docs.is_null(),
+                    "a NULL config selected no workload"
+                );
             } else {
                 unchanged::<CResultV3>(|out| benchset_result_v3(h.0, out, size::<CResultV3>()));
+                unchanged::<CResultV4>(|out| benchset_result_v4(h.0, out, size::<CResultV4>()));
             }
+        }
+    }
+}
+
+#[test]
+fn v4_rejection_reports_docs_only_for_a_known_workload() {
+    unsafe {
+        for (benchmark, reserved, reason) in [
+            (0, 0, "unknown benchmark"),
+            (
+                Benchmark::MultiCore as u32,
+                1,
+                "reserved config field must be zero",
+            ),
+        ] {
+            let h = Owned::new();
+            let config = Config {
+                benchmark,
+                reserved,
+                ..config()
+            };
+            assert_eq!(
+                benchset_run(h.0, &config, None, ptr::null_mut()),
+                Status::Failed as u32
+            );
+            let result = v4(h.0);
+            assert_eq!(result.base.base.base.status, Status::Failed as u32);
+            assert_eq!(result.docs, config::benchset_benchmark_docs(benchmark));
+            assert_eq!(
+                CStr::from_ptr(benchset_reason(h.0)).to_str().unwrap(),
+                reason
+            );
         }
     }
 }
@@ -902,6 +961,12 @@ fn extended_getter_recovers_poisoned_result_mutex() {
         let linked = v3(h.0);
         assert_eq!(linked.base.base.status, Status::Failed as u32);
         assert_reference_views(linked.reference_machine, linked.reference_run);
+        let documented = v4(h.0);
+        assert_same_v3(&documented.base, &linked);
+        assert_eq!(
+            documented.docs,
+            config::benchset_benchmark_docs(linked.base.base.benchmark)
+        );
     }
 }
 

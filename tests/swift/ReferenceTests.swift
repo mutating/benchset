@@ -139,9 +139,31 @@ private func expectMemoryReference(_ result: BenchmarkResult, unit: String) {
     #expect(run.results.map { $0.score } == piMemoryReferenceRun.results.map { $0.score })
     #expect(result.referenceMachine.shortName == piReferenceMachine.shortName)
     #expect(result.unit == unit)
+    #expect(result.workloadDocs == benchmarkDocs(for: result.benchmark))
+    #expect(result.workloadDocs["EN"]?.contains(unit) == true)
+    #expect(result.workloadDocs["RU"]?.isEmpty == false)
 }
 
 extension BenchsetTests {
+    @Test func documentationMatchesNativeUTF8ForEveryNamedBenchmark() throws {
+        let workloads: [(Benchmark, String, String, String)] = [
+            (.singleCore, "single_core", "one worker", "одном рабочем потоке"),
+            (.multiCore, "multi_core", "available workers", "доступных рабочих потоках"),
+            (.memoryBandwidth, "memory_bandwidth", "192 MiB", "192 МиБ"),
+            (.memoryLatency, "memory_latency", "128 MiB", "128 МиБ"),
+        ]
+        #expect(Set(benchmarksDocs.keys) == Set(workloads.map { $0.1 }))
+        for (benchmark, name, en, ru) in workloads {
+            let native = try #require(benchset_benchmark_docs(benchmark.rawValue)).pointee
+            let expected = ["EN": String(cString: native.en), "RU": String(cString: native.ru)]
+            #expect(benchmarkDocs(for: benchmark) == expected)
+            let docs = try #require(benchmarksDocs[name])
+            #expect(docs == expected)
+            #expect(docs["EN"]?.contains(en) == true)
+            #expect(docs["RU"]?.contains(ru) == true)
+        }
+    }
+
     @Test func memoryScoresUseTheMemoryCalibrationAndUnits() throws {
         let reference = piMemoryReferenceRun
         #expect(reference.results.map { $0.benchmark } == ["memory_bandwidth", "memory_latency"])
@@ -151,6 +173,7 @@ extension BenchsetTests {
             let result = try runner.run(benchmark, warmupSeconds: 0, measurementSeconds: 0.2)
             #expect(result.success)
             #expect(result.benchmark == benchmark)
+            #expect(result.workloadDocs == benchmarksDocs[calibration.benchmark])
             expectMemoryReference(result, unit: unit)
             let score = try #require(result.score)
             #expect(result.iterations > 0)
@@ -208,8 +231,7 @@ extension BenchsetTests {
     @Test func resultReferencesPreserveMemberwiseConstructionAndValueSemantics() {
         for benchmark in [Benchmark.singleCore, .multiCore] {
             for status: UInt32 in [0, 1, 2] {
-                // Keep the complete pre-reference memberwise initializer: the
-                // new computed properties must not introduce required arguments.
+                // Calibration is still available on a constructed result.
                 let result = BenchmarkResult(
                     benchmark: benchmark, version: "constructed", status: status,
                     reason: status == 0 ? nil : "constructed failure", score: status == 0 ? 0 : nil,
@@ -218,7 +240,11 @@ extension BenchsetTests {
                     unstable: false, piEquivalent: status == 0 ? 0 : nil
                 )
                 expectResultReference(result)
+                var localDocs = result.workloadDocs
+                #expect(localDocs == benchmarkDocs(for: benchmark) && localDocs.count == 2)
+                localDocs.removeAll()
                 let copied = result
+                #expect(copied.workloadDocs.count == 2 && localDocs.isEmpty)
                 let machine = result.referenceMachine
                 let run = result.referenceRun
                 var localResults = run.results

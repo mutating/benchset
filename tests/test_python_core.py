@@ -12,6 +12,7 @@ from typing import Any, List, TextIO, Type
 import pytest
 
 from benchset import (
+    BENCHMARKS_DOCS,
     AggregatedScores,
     BenchmarkResult,
     BenchmarkRunner,
@@ -532,6 +533,7 @@ def test_python_transports_native_registry_ids_and_utf8_byte_lengths(name: str) 
     assert library.config is not None
     assert library.config.benchmark == 73
     assert result.benchmark == name
+    assert result.docs == {}
 
 
 @pytest.mark.parametrize('fail_at', [1, 2])
@@ -559,6 +561,7 @@ def test_suite_child_decoder_failure_keeps_prefix_and_frees_once(
     suite = run_all(warmup_seconds=0, measurement_seconds=.03)
     assert len(suite.results) == fail_at
     assert all(item.success for item in suite.results[:-1])
+    assert all(vars(item)['docs'] == BENCHMARKS_DOCS[item.benchmark] for item in suite.results)
     assert suite.results[-1].status == 'failed'
     assert suite.results[-1].reason == ('native sample is unavailable' if getter == 'benchset_sample'
                                        else 'native library did not return a result')

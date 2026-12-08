@@ -15,9 +15,19 @@ from typing import List, Optional, Type
 
 import pytest
 
+from benchset import BENCHMARKS_DOCS, BenchmarkResult
+from benchset._metadata import DATA
 from scripts.cargo import build, publish
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_public_benchmark_docs_do_not_share_generated_input_dicts(monkeypatch: pytest.MonkeyPatch) -> None:
+    catalog = BENCHMARKS_DOCS['single_core']
+    original = dict(catalog)
+    monkeypatch.setitem(DATA['benchmarks_docs']['single_core'], 'EN', 'Changed source metadata')
+    assert catalog == original
+    assert BenchmarkResult('single_core').docs == original
 
 
 @pytest.mark.parametrize('argument', [None, '--help', '--version'])
@@ -50,12 +60,17 @@ assert type(benchset.DEFAULT_MEASUREMENT_SECONDS) is float
 result = benchset.BenchmarkResult('single_core')
 assert result.reference_machine is benchset.PI_REFERENCE_MACHINE
 assert result.reference_run is benchset.PI_REFERENCE_RUN
-assert json.loads(json.dumps(asdict(result)))['reference_machine']['short_name'] == 'pi'
+payload = json.loads(json.dumps(asdict(result)))
+assert payload['reference_machine']['short_name'] == 'pi'
+assert payload['docs'] == benchset.BENCHMARKS_DOCS['single_core']
+assert set(payload['docs']) == {'EN', 'RU'}
+assert 'одном рабочем потоке' in payload['docs']['RU']
 if len(sys.argv) > 2:
     from benchset.cli import main
     assert main([sys.argv[2]]) == 0
 '''
-    command = [sys.executable, '-c', program, str(archive)]
+    command = [sys.executable, '-c', f'exec({program!a})', str(archive)]
+    assert command[2].isascii()
     if argument is not None:
         command.append(argument)
     environment = dict(os.environ)
@@ -295,7 +310,28 @@ result = benchset.BenchmarkResult('single_core')
 assert result.warmup_seconds == 120.0 and result.measurement_seconds == 60.0
 assert result.reference_machine is benchset.PI_REFERENCE_MACHINE
 assert result.reference_run is benchset.PI_REFERENCE_RUN
+catalog = benchset.BENCHMARKS_DOCS
+assert set(catalog) == set(benchset.BENCHMARKS + benchset.MEMORY_BENCHMARKS)
+for docs in catalog.values():
+    assert set(docs) == {'EN', 'RU'}
+    assert docs['EN'].isascii() and not docs['RU'].isascii()
+    assert all(chr(0) not in text for text in docs.values())
+assert result.docs == catalog['single_core']
+assert 'integer arithmetic' in result.docs['EN']
+assert benchset.BenchmarkResult('unknown').docs == {}
+assert benchset.BenchmarkResult(None).docs == {}
 payload = json.loads(json.dumps(asdict(result)))
+assert payload['docs'] == catalog['single_core']
+result.docs['RU'] = 'Edited result'
+assert benchset.BenchmarkResult('single_core').docs == catalog['single_core']
+assert result.docs['RU'] != catalog['single_core']['RU']
+for mapping, key in ((catalog, 'single_core'), (catalog['single_core'], 'RU')):
+    try:
+        mapping[key] = 'Overwritten'
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('catalog must be read-only')
 assert payload['reference_machine']['memory_bytes'] == 8589934592
 assert type(payload['reference_machine']['memory_bytes']) is int
 assert payload['reference_run']['results'] == [
@@ -455,8 +491,8 @@ def test_rust_generated_snapshot_tracks_registry_defaults_and_calibration(tmp_pa
     """Keep the checked snapshot fresh and derive every field from Rust definitions.
 
     A small real Cargo project compiles the actual build script. Rebuilding it
-    after changing only Rust names/order/defaults/calibration proves rerun paths,
-    exact float transport and JSON escaping. Importing a fresh Python package
+    after changing Rust catalog metadata, defaults and calibration checks rerun
+    paths, exact float transport and JSON escaping. Importing a fresh Python package
     with that snapshot catches handwritten fallback copies in the wrappers.
     The historical calibration JSON is
     independent evidence and is deliberately absent from this runtime source.
@@ -477,12 +513,20 @@ def test_rust_generated_snapshot_tracks_registry_defaults_and_calibration(tmp_pa
     snapshot = json.loads(metadata)
     assert snapshot == json.loads((ROOT / 'benchset/_metadata.json').read_text(encoding='utf-8'))
     catalog = native / 'src/catalog.rs'
-    catalog.write_text(catalog.read_text().replace(
+    catalog.write_text(catalog.read_text(encoding='utf-8').replace(
         '[Benchmark::SingleCore, Benchmark::MultiCore]', '[Benchmark::MultiCore, Benchmark::SingleCore]',
-    ).replace('"single_core"', '"renamed"').replace('120.0', '1.2345678901234567').replace('60.0', '9.876543210987654'))
+    ).replace(r'"single_core\0"', r'"renamed\0"').replace(
+        'Measures sustained CPU throughput with one worker', 'Measures a renamed workload',
+    ).replace(
+        'Измеряет устойчивую производительность CPU', 'Измеряет изменённую нагрузку CPU',
+    ).replace('120.0', '1.2345678901234567').replace('60.0', '9.876543210987654'), encoding='utf-8')
     metadata = build(project, [cargo, 'build', '--offline'], environment)
     changed = json.loads(metadata)
-    assert changed['benchmarks'] == [{'id': 2, 'name': 'multi_core'}, {'id': 1, 'name': 'renamed'}]
+    assert [(item['id'], item['name']) for item in changed['benchmarks']] == [(2, 'multi_core'), (1, 'renamed')]
+    assert changed['benchmarks_docs']['multi_core'] == snapshot['benchmarks_docs']['multi_core']
+    assert 'single_core' not in changed['benchmarks_docs']
+    assert changed['benchmarks_docs']['renamed']['EN'].startswith('Measures a renamed workload')
+    assert changed['benchmarks_docs']['renamed']['RU'].startswith('Измеряет изменённую нагрузку CPU')
     assert changed['default_warmup_seconds'] == 1.2345678901234567
     assert changed['default_measurement_seconds'] == 9.876543210987654
     assert changed['reference_machine'] == snapshot['reference_machine']
@@ -521,6 +565,9 @@ configuration = Settings(_sources=[])
 assert configuration.warmup == benchset.DEFAULT_WARMUP_SECONDS
 assert configuration.duration == benchset.DEFAULT_MEASUREMENT_SECONDS
 result = benchset.BenchmarkResult('renamed')
+assert result.docs == benchset.BENCHMARKS_DOCS['renamed']
+assert result.docs['EN'].startswith('Measures a renamed workload')
+assert result.docs['RU'].startswith('Измеряет изменённую нагрузку CPU')
 assert result.warmup_seconds == benchset.DEFAULT_WARMUP_SECONDS
 assert result.measurement_seconds == benchset.DEFAULT_MEASUREMENT_SECONDS
 assert result.reference_machine is benchset.PI_REFERENCE_MACHINE

@@ -1,4 +1,6 @@
 /* Public C consumer: compile independently against the installed C header. */
+#define EN 1
+#define RU 2
 #include "benchset.h"
 /** Repeated indirect inclusion must preserve a valid, self-contained C interface. */
 #include "benchset.h"
@@ -9,6 +11,7 @@
 #include <string.h>
 #include "memory_checks.h"
 
+_Static_assert(EN == 1 && RU == 2, "consumer language macros");
 _Static_assert(BENCHSET_ABI_VERSION == 1u, "ABI version");
 _Static_assert(BENCHSET_SINGLE_CORE == 1u && BENCHSET_MULTI_CORE == 2u, "benchmark wire values");
 _Static_assert(BENCHSET_COMPLETED == 0u && BENCHSET_CANCELLED == 1u && BENCHSET_FAILED == 2u,
@@ -27,6 +30,8 @@ _Static_assert(sizeof(BenchsetResultV3) == 120 && _Alignof(BenchsetResultV3) == 
 _Static_assert(offsetof(BenchsetResultV3, base) == 0, "V2 prefix");
 _Static_assert(offsetof(BenchsetResultV3, reference_machine) == 104, "machine pointer offset");
 _Static_assert(offsetof(BenchsetResultV3, reference_run) == 112, "run pointer offset");
+_Static_assert(sizeof(BenchsetResultV4) == 128 && offsetof(BenchsetResultV4, docs) == 120, "V4 layout");
+_Static_assert(sizeof(BenchsetBenchmarkDocs) == 16 && offsetof(BenchsetBenchmarkDocs, ru) == 8, "docs layout");
 _Static_assert(sizeof(BenchsetReferenceMachine) == 56, "machine layout");
 _Static_assert(offsetof(BenchsetReferenceMachine, memory_bytes) == 40, "RAM offset");
 _Static_assert(offsetof(BenchsetReferenceMachine, cpu_cores) == 48, "cores offset");
@@ -98,6 +103,16 @@ int main(void) {
     BenchsetReferenceBenchmarkResult calibration[2];
     assert(benchset_abi_version() == BENCHSET_ABI_VERSION);
     assert(benchset_version() != NULL);
+    assert(benchset_benchmark_docs(0) == NULL);
+    uint64_t doc_count = 0;
+    const BenchsetBenchmarkDocsEntry *catalog = benchset_benchmarks_docs(&doc_count);
+    assert(catalog != NULL && doc_count == 4);
+    for (uint64_t i = 0; i < doc_count; ++i) {
+        const BenchsetBenchmarkDocsEntry *entry = &catalog[i];
+        assert(benchset_benchmark_id((const uint8_t *)entry->name, strlen(entry->name)) == entry->benchmark);
+        assert(benchset_benchmark_docs(entry->benchmark) == &entry->docs);
+        assert(strlen(entry->docs.en) > 0 && strlen(entry->docs.ru) > 0);
+    }
     assert(benchset_reference_machine(&machine, sizeof(machine)) == 1);
     assert(strcmp(machine.name, "Raspberry Pi 5 Model B Rev 1.0") == 0);
     assert(strcmp(machine.short_name, "pi") == 0);
@@ -138,6 +153,8 @@ int main(void) {
     const BenchsetReferenceRun *canonical_run = NULL;
     unavailable_v3(NULL, sizeof(BenchsetResultV3));
     for (uint32_t benchmark = BENCHSET_SINGLE_CORE; benchmark <= BENCHSET_MULTI_CORE; ++benchmark) {
+        const BenchsetBenchmarkDocs *docs = benchset_benchmark_docs(benchmark);
+        assert(docs != NULL && strstr(docs->en, "iterations per second") != NULL);
         BenchsetHandle *handle = benchset_create();
         assert(handle != NULL);
         BenchsetConfig config;
@@ -163,6 +180,10 @@ int main(void) {
         assert(result.base.abi_version == BENCHSET_ABI_VERSION);
         assert(result.base.status == status);
         assert(result.base.benchmark == benchmark);
+        BenchsetResultV4 documented;
+        assert(benchset_result_v4(handle, &documented, sizeof(documented)) == 1);
+        assert(documented.base.base.base.benchmark == benchmark);
+        assert(documented.base.base.base.status == status && documented.docs == docs);
         assert(result.has_pi_equivalent == (status == BENCHSET_COMPLETED ? 1u : 0u));
         if (status == BENCHSET_COMPLETED) {
             assert(result.base.score > 0);
@@ -235,13 +256,15 @@ int main(void) {
             if (status == BENCHSET_CANCELLED) benchset_cancel(handle);
             else config.reserved = 1;
             assert(benchset_run(handle, &config, NULL, NULL) == status);
-            BenchsetResultV3 result;
-            assert(benchset_result_v3(handle, &result, sizeof(result)) == 1);
-            assert(result.base.base.benchmark == workload && result.base.base.status == status);
-            assert(result.base.has_pi_equivalent == 0);
-            assert(result.reference_machine == canonical_machine);
-            assert(result.reference_run == canonical_run);
+            BenchsetResultV4 result;
+            assert(benchset_result_v4(handle, &result, sizeof(result)) == 1);
+            assert(result.base.base.base.benchmark == workload && result.base.base.base.status == status);
+            assert(result.base.base.has_pi_equivalent == 0);
+            assert(result.base.reference_machine == canonical_machine);
+            assert(result.base.reference_run == canonical_run);
+            assert(result.docs == benchset_benchmark_docs(workload));
             benchset_free(handle);
+            assert(result.docs->ru[0] != '\0');
             memset(&result, 0, sizeof(result));
             assert_views(canonical_machine, canonical_run);
         }

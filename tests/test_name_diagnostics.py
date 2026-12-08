@@ -1,10 +1,18 @@
 """Caller string operators in unknown-benchmark diagnostics retain Python semantics."""
 
-from typing import List, Type, cast
+import pickle
+from dataclasses import replace
+from typing import List, Optional, Type, cast
 
 import pytest
 
-from benchset import BenchmarkRunner
+from benchset import (
+    BENCHMARKS,
+    BENCHMARKS_DOCS,
+    BenchmarkResult,
+    BenchmarkRunner,
+    SuiteResult,
+)
 from benchset._native import Native
 
 
@@ -32,15 +40,16 @@ def test_unknown_name_concatenation_preserves_prefix_and_result() -> None:
     assert calls == ['unknown benchmark: ']
 
 
-def test_string_proxy_retains_unknown_benchmark_diagnostic() -> None:
+@pytest.mark.parametrize('recognized', [False, True])
+def test_string_proxy_retains_unknown_diagnostic_or_reports_the_recognized_workload(recognized: bool) -> None:
     class NameProxy:
         def __getattribute__(self, name: str) -> object:
             if name == '__class__':
                 return str
             return super().__getattribute__(name)
 
-        def __eq__(self, _other: object) -> bool:
-            return False
+        def __eq__(self, other: object) -> bool:
+            return recognized and other is BENCHMARKS[1]
 
         def __hash__(self) -> int:
             raise AssertionError('benchmark lookup must not hash the caller name')
@@ -50,10 +59,82 @@ def test_string_proxy_retains_unknown_benchmark_diagnostic() -> None:
 
     name = cast(str, NameProxy())
     assert isinstance(name, str)
-    result = BenchmarkRunner().run(name, warmup_seconds=0, measurement_seconds=0.01)
-    assert result.status == 'failed'
+    runner = BenchmarkRunner()
+    result = runner.run(name, warmup_seconds=1, measurement_seconds=0.01,
+                        on_progress=lambda _event: runner.cancel())
+    if recognized:
+        assert result.status == 'cancelled'
+        assert result.benchmark == 'multi_core'
+        assert result.docs == BENCHMARKS_DOCS['multi_core']
+    else:
+        assert result.status == 'failed'
+        assert result.benchmark is name
+        assert result.reason == 'unknown benchmark: string proxy'
+        assert result.docs == {}
+
+
+class _SwitchableName(str):  # noqa: SLOT000 — Exercise a caller alias with legacy pickle support.
+    __hash__ = str.__hash__
+    enabled = False
+
+    def __eq__(self, other: object) -> bool:
+        return self.enabled and other is BENCHMARKS[0]
+
+@pytest.mark.parametrize('enable_after_failure', [False, True])
+@pytest.mark.parametrize('protocol', [None, *range(pickle.HIGHEST_PROTOCOL + 1)])
+def test_rejected_catalog_spelling_preserves_the_caller_alias(
+    enable_after_failure: bool, protocol: Optional[int],
+) -> None:
+    runner = BenchmarkRunner()
+    name = _SwitchableName('single_core')
+    result = runner.run(name, measurement_seconds=0.01)
+    if protocol is not None:
+        name, result = pickle.loads(pickle.dumps((name, result), protocol=protocol))
+    copied = replace(result, reason='operator diagnostic')
+    assert result.status == copied.status == 'failed'
+    assert result.reason == 'unknown benchmark: single_core'
+    assert result.benchmark is copied.benchmark is name
+    assert (result.benchmark == 'single_core') is False
+    assert result.docs == {}
+    assert copied.docs == BENCHMARKS_DOCS['single_core']
+    name.enabled = enable_after_failure
+    retried = runner.run(copied.benchmark, warmup_seconds=1, measurement_seconds=0.01,
+                         on_progress=lambda _event: runner.cancel())
+    if enable_after_failure:
+        assert retried.status == 'cancelled'
+        assert retried.benchmark is name
+        assert retried.docs == BENCHMARKS_DOCS['single_core']
+    else:
+        assert retried.reason == result.reason
+        assert retried.docs == {}
+
+
+def test_rejected_catalog_spelling_keeps_the_callers_display_label() -> None:
+    class DisplayName(_SwitchableName):
+        __slots__ = ()
+
+        def __str__(self) -> str:
+            return 'display label'
+
+    name = DisplayName('single_core')
+    result = BenchmarkRunner().run(name, measurement_seconds=.01)
     assert result.benchmark is name
-    assert result.reason == 'unknown benchmark: string proxy'
+    assert str(result.benchmark) == 'display label'
+    assert result.docs == {}
+
+
+def test_aggregate_stops_at_a_rejected_alias_before_comparing_later_names() -> None:
+    class LaterName(str):
+        __slots__ = ()
+        __hash__ = str.__hash__
+
+        def __eq__(self, _other: object) -> bool:
+            pytest.fail('a later name was compared after the first mismatch')
+
+    failed = BenchmarkRunner().run(_SwitchableName('single_core'), measurement_seconds=.01)
+    assert failed.status == 'failed'
+    later = BenchmarkResult(LaterName('multi_core'), status='completed', pi_equivalent=1.0)
+    assert SuiteResult.from_results((failed, later)).aggregated_scores.pi_equivalent is None
 
 
 @pytest.mark.parametrize('error_type', [RuntimeError, OSError, OverflowError, ValueError,

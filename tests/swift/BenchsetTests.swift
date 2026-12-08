@@ -270,6 +270,14 @@ struct BenchsetTests {
         #expect(suite.results.map { $0.samples[0].elapsedSeconds } == [1, 2])
         #expect(suite.results.map { $0.samples[0].iterations } == [8, 16])
         #expect(suite.aggregatedScores.piEquivalent == 1)
+        let singleDocs = try #require(benchmarksDocs["single_core"])
+        let multiDocs = try #require(benchmarksDocs["multi_core"])
+        #expect(suite.results.map(\.workloadDocs) == [singleDocs, multiDocs])
+        var edited = suite.results[0].workloadDocs
+        edited.removeValue(forKey: "RU")
+        #expect(edited["RU"] == nil)
+        #expect(suite.results[0].workloadDocs == singleDocs)
+        #expect(benchmarksDocs["single_core"] == singleDocs)
     }
 
     /// Releases suite progress captures, runner and native owner on every exit.
@@ -532,6 +540,8 @@ struct BenchsetTests {
                 #expect(stub.configs.allSatisfy { $0.warmup_seconds == 120 && $0.measurement_seconds == 60 })
                 #expect(result.results.count == stop)
                 #expect(result.results.last?.status == status)
+                let expected = [Benchmark.singleCore, .multiCore].prefix(stop).map { benchmarkDocs(for: $0) }
+                #expect(result.results.map(\.workloadDocs) == expected)
                 #expect(result.aggregatedScores.piEquivalent == nil)
                 #expect(stub.suiteFrees == 1)
             }
@@ -665,6 +675,7 @@ struct BenchsetTests {
             #expect(result.success)
             expectResultReference(result)
             #expect(result.benchmark == benchmark)
+            #expect(result.workloadDocs == benchmarkDocs(for: benchmark))
             #expect(result.workers == (benchmark == .singleCore ? 1 : UInt32(ProcessInfo.processInfo.activeProcessorCount)))
             #expect((result.score ?? 0) > 0)
             #expect(result.score! == Double(result.iterations) / result.elapsedSeconds)

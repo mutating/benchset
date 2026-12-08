@@ -8,8 +8,8 @@ pub struct CAggregatedScores {
 }
 
 #[repr(C)]
-pub struct CSuiteResult {
-    pub results: *const CResultV3,
+pub struct CSuiteResult<T = CResultV3> {
+    pub results: *const T,
     pub result_count: u64,
     pub aggregated_scores: CAggregatedScores,
 }
@@ -27,11 +27,30 @@ pub type ConfigCallback = Option<unsafe extern "C" fn(u32, *mut Config, *mut c_v
 struct StoredSuite {
     result: SuiteResult,
     views: Vec<CResultV3>,
+    documented_views: Vec<CResultV4>,
     reasons: Vec<CString>,
 }
 
-// SAFETY: Views contain only immutable global calibration pointers. The vectors and
-// their values are owned by this record and accessed under the handle's mutex.
+impl StoredSuite {
+    fn new(result: SuiteResult, reasons: Vec<CString>) -> Self {
+        let views: Vec<_> = result.results.iter().map(linked_result).collect();
+        let documented_views = views
+            .iter()
+            .copied()
+            .zip(crate::BENCHMARKS)
+            .map(|(view, benchmark)| documented_result(view, Some(benchmark)))
+            .collect();
+        Self {
+            result,
+            views,
+            documented_views,
+            reasons,
+        }
+    }
+}
+
+// SAFETY: Views point only to immutable global calibration and documentation.
+// Their backing vectors belong to this record and are published under the mutex.
 unsafe impl Send for StoredSuite {}
 
 pub struct SuiteHandle {
@@ -60,7 +79,7 @@ pub unsafe extern "C" fn benchset_run_all(
     callback: SuiteCallback,
     user: *mut c_void,
 ) -> u32 {
-    unsafe { benchset_run_all_observed(handle, config, callback, None, user) }
+    unsafe { run_all_native(handle, config, callback, None, None, user) }
 }
 
 /// Publish borrowed child snapshots before the next benchmark starts.
@@ -72,12 +91,24 @@ pub unsafe extern "C" fn benchset_run_all_observed(
     on_result: ResultCallback,
     user: *mut c_void,
 ) -> u32 {
-    unsafe { benchset_run_all_configured(handle, config, callback, on_result, None, user) }
+    unsafe { run_all_native(handle, config, callback, on_result, None, user) }
 }
 
 /// Configure each borrowed child copy before validation, or abort without a child result.
 #[no_mangle]
 pub unsafe extern "C" fn benchset_run_all_configured(
+    handle: *mut SuiteHandle,
+    config: *const Config,
+    callback: SuiteCallback,
+    on_result: ResultCallback,
+    on_config: ConfigCallback,
+    user: *mut c_void,
+) -> u32 {
+    unsafe { run_all_native(handle, config, callback, on_result, on_config, user) }
+}
+
+// Keep suite handles and their published views in the library image that owns them.
+unsafe fn run_all_native(
     handle: *mut SuiteHandle,
     config: *const Config,
     callback: SuiteCallback,
@@ -159,6 +190,7 @@ fn execute_suite(
         };
         execute(
             &current,
+            Some(benchmark),
             &mut || config,
             &mut |progress| notify(benchmark, progress),
             runner,
@@ -176,12 +208,8 @@ fn execute_suite(
             .last()
             .map_or(Status::Failed, |result| result.status) as u32
     };
-    let views = result.results.iter().map(linked_result).collect();
-    *handle.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(StoredSuite {
-        result,
-        views,
-        reasons,
-    });
+    *handle.result.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(StoredSuite::new(result, reasons));
     status
 }
 
@@ -198,7 +226,26 @@ pub unsafe extern "C" fn benchset_suite_result(
     out: *mut CSuiteResult,
     size: u32,
 ) -> i32 {
-    if handle.is_null() || out.is_null() || size as usize != std::mem::size_of::<CSuiteResult>() {
+    unsafe { copy_suite_view(handle, out, size, |stored| &stored.views) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn benchset_suite_result_v2(
+    handle: *const SuiteHandle,
+    out: *mut CSuiteResult<CResultV4>,
+    size: u32,
+) -> i32 {
+    unsafe { copy_suite_view(handle, out, size, |stored| &stored.documented_views) }
+}
+
+unsafe fn copy_suite_view<T>(
+    handle: *const SuiteHandle,
+    out: *mut CSuiteResult<T>,
+    size: u32,
+    entries: impl FnOnce(&StoredSuite) -> &[T],
+) -> i32 {
+    if handle.is_null() || out.is_null() || size as usize != std::mem::size_of::<CSuiteResult<T>>()
+    {
         return 0;
     }
     let handle = unsafe { &*handle };
@@ -207,9 +254,10 @@ pub unsafe extern "C" fn benchset_suite_result(
         return 0;
     };
     let equivalent = stored.result.aggregated_scores.pi_equivalent;
+    let entries = entries(stored);
     let value = CSuiteResult {
-        results: stored.views.as_ptr(),
-        result_count: stored.result.results.len() as u64,
+        results: entries.as_ptr(),
+        result_count: entries.len() as u64,
         aggregated_scores: CAggregatedScores {
             pi_equivalent: equivalent.unwrap_or(0.0),
             has_pi_equivalent: u32::from(equivalent.is_some()),

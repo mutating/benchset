@@ -102,6 +102,26 @@ fn nulls_unavailable_outputs_and_invalid_configs() {
         }
         assert_eq!(out.result_count, 123);
         assert_eq!(out.aggregated_scores.pi_equivalent, 456.0);
+        let mut documented = CSuiteResult::<CResultV4> {
+            results: ptr::null(),
+            result_count: 123,
+            aggregated_scores: CAggregatedScores {
+                pi_equivalent: 456.0,
+                has_pi_equivalent: 7,
+            },
+        };
+        let size = size_of::<CSuiteResult<CResultV4>>() as u32;
+        for (handle, output, bytes) in [
+            (ptr::null(), &mut documented as *mut _, size),
+            (h.0.cast_const(), ptr::null_mut(), size),
+            (h.0.cast_const(), &mut documented, size - 1),
+            (h.0.cast_const(), &mut documented, size),
+        ] {
+            assert_eq!(benchset_suite_result_v2(handle, output, bytes), 0);
+        }
+        assert!(documented.results.is_null());
+        assert_eq!(documented.result_count, 123);
+        assert_eq!(documented.aggregated_scores.has_pi_equivalent, 7);
         let mut entry = MaybeUninit::<CResultV3>::uninit();
         ptr::write_bytes(
             entry.as_mut_ptr().cast::<u8>(),
@@ -437,16 +457,34 @@ fn suite_getters_preserve_zero_aggregate_and_indexed_samples() {
                 result
             })
             .collect();
-        let result = SuiteResult::new(results);
-        let views = result.results.iter().map(linked_result).collect();
-        *(*h.0).result.lock().unwrap() = Some(StoredSuite {
-            result,
-            views,
-            reasons: vec![CString::new("").unwrap(), CString::new("").unwrap()],
-        });
+        *(*h.0).result.lock().unwrap() = Some(StoredSuite::new(
+            SuiteResult::new(results),
+            vec![CString::new("").unwrap(), CString::new("").unwrap()],
+        ));
         let out = summary(h.0);
         assert_eq!(out.aggregated_scores.pi_equivalent, 0.0);
         assert_eq!(out.aggregated_scores.has_pi_equivalent, 1);
+        let mut documented = MaybeUninit::<CSuiteResult<CResultV4>>::uninit();
+        assert_eq!(
+            benchset_suite_result_v2(
+                h.0,
+                documented.as_mut_ptr(),
+                size_of::<CSuiteResult<CResultV4>>() as u32,
+            ),
+            1
+        );
+        let documented = documented.assume_init();
+        assert_eq!(documented.result_count, out.result_count);
+        assert_eq!(documented.aggregated_scores.pi_equivalent, 0.0);
+        assert_eq!(documented.aggregated_scores.has_pi_equivalent, 1);
+        for (index, benchmark) in crate::BENCHMARKS.into_iter().enumerate() {
+            let entry = &*documented.results.add(index);
+            assert_eq!(entry.base.base.base.benchmark, benchmark as u32);
+            assert_eq!(
+                entry.docs,
+                super::super::config::benchset_benchmark_docs(benchmark as u32)
+            );
+        }
         for (result_index, samples) in expected.iter().enumerate() {
             for (sample_index, expected) in samples.iter().enumerate() {
                 let mut sample = MaybeUninit::<CSample>::uninit();

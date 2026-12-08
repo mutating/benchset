@@ -2,7 +2,8 @@
 
 import json
 from pkgutil import get_data
-from typing import List, TypedDict, cast
+from types import MappingProxyType
+from typing import Dict, List, Mapping, Optional, TypedDict, cast
 
 
 class BenchmarkData(TypedDict):
@@ -40,6 +41,7 @@ class ReferenceRunData(TypedDict):
 class Metadata(TypedDict):
     benchmarks: List[BenchmarkData]
     memory_benchmarks: List[MemoryBenchmarkData]
+    benchmarks_docs: Dict[str, Dict[str, str]]
     default_warmup_seconds: float
     default_measurement_seconds: float
     reference_machine: ReferenceMachineData
@@ -53,6 +55,26 @@ _catalog = [*DATA['benchmarks'], *DATA['memory_benchmarks']]
 BENCHMARK_NAMES = {item['id']: item['name'] for item in _catalog}
 MEMORY_BENCHMARK_IDS = frozenset(item['id'] for item in DATA['memory_benchmarks'])
 _NAMES = {item['name']: item['name'] for item in _catalog}
+BENCHMARKS_DOCS: Mapping[str, Mapping[str, str]] = MappingProxyType({
+    name: MappingProxyType(dict(docs)) for name, docs in DATA['benchmarks_docs'].items()
+})
+
+
+def _catalog_key(name: str) -> Optional[str]:
+    if issubclass(type(name), str):
+        return str.__str__(name)
+    return None
+
+
+def _result_name(name: str, benchmark_id: int) -> str:
+    canonical = BENCHMARK_NAMES.get(benchmark_id)
+    if canonical is None:
+        return name
+    return name if _catalog_key(name) == canonical and benchmark_id not in MEMORY_BENCHMARK_IDS else canonical
+
+
+def _docs_for_name(benchmark: str) -> Dict[str, str]:
+    return dict(BENCHMARKS_DOCS.get(_catalog_key(benchmark) or '', {}))
 
 
 def canonical_name(value: bytes) -> str:

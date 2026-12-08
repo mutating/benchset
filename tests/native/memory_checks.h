@@ -10,6 +10,8 @@ struct MemoryCase {
     uint32_t id;
     const char *name;
     const char *unit;
+    const char *working_set_en;
+    const char *working_set_ru;
 };
 
 struct MemoryProgress {
@@ -78,6 +80,20 @@ static void check_memory_run(const struct MemoryCase *workload, const BenchsetRe
     assert(result.reference_run != NULL && result.reference_machine != NULL);
     assert(result.reference_run->started_at_unix_seconds == series->started_at_unix_seconds);
     assert(strcmp(result.reference_machine->short_name, "pi") == 0);
+    BenchsetResultV4 documented;
+    assert(benchset_result_v4(handle, &documented, sizeof(documented)) == 1);
+    assert(documented.base.base.base.benchmark == raw->benchmark);
+    assert(documented.base.base.base.status == raw->status);
+    assert(documented.base.base.base.score == raw->score);
+    assert(documented.base.base.base.iterations == raw->iterations);
+    assert(documented.base.base.pi_equivalent == result.base.pi_equivalent);
+    assert(documented.base.base.has_pi_equivalent == result.base.has_pi_equivalent);
+    assert(documented.base.reference_machine == result.reference_machine);
+    assert(documented.base.reference_run == result.reference_run);
+    const BenchsetBenchmarkDocs *docs = documented.docs;
+    assert(docs != NULL && docs == benchset_benchmark_docs(workload->id));
+    assert(strstr(docs->en, workload->unit) != NULL);
+    assert(strstr(docs->en, workload->working_set_en) != NULL);
     check_memory_samples(handle, raw);
     if (status == BENCHSET_COMPLETED) {
         const double rate = (double)raw->iterations / raw->elapsed_seconds;
@@ -110,14 +126,16 @@ static void check_memory_run(const struct MemoryCase *workload, const BenchsetRe
         }
     }
     benchset_free(handle);
+    assert(strstr(docs->ru, workload->working_set_ru) != NULL);
     assert(result.reference_run->result_count == series->result_count);
     assert(strcmp(result.reference_machine->short_name, "pi") == 0);
 }
 
 static void check_memory_benchmarks(void) {
     const struct MemoryCase workloads[] = {
-        {BENCHSET_MEMORY_BANDWIDTH, "memory_bandwidth", "GB/s"},
-        {BENCHSET_MEMORY_LATENCY, "memory_latency", "ns/access"},
+        /* The three escaped UTF-8 letters are the Russian abbreviation for MiB. */
+        {BENCHSET_MEMORY_BANDWIDTH, "memory_bandwidth", "GB/s", "192 MiB", "192 \xD0\x9C\xD0\xB8\xD0\x91"},
+        {BENCHSET_MEMORY_LATENCY, "memory_latency", "ns/access", "128 MiB", "128 \xD0\x9C\xD0\xB8\xD0\x91"},
     };
     assert(BENCHSET_MEMORY_BANDWIDTH == 3 && BENCHSET_MEMORY_LATENCY == 4);
     BenchsetReferenceRun cpu;

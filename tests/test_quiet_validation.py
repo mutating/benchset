@@ -356,7 +356,8 @@ fn result(benchmark: Benchmark, value: f64) -> BenchmarkResult {
     BenchmarkResult { benchmark, version:"test", status:Status::Completed, reason:String::new(),
         score:None,workers:1,warmup_seconds:0.0,measurement_seconds:1.0,elapsed_seconds:1.0,
         iterations:1,checksum:0,samples:vec![],variation_percent:None,unstable:false,
-        pi_equivalent:Some(value),reference_machine:&PI_REFERENCE_MACHINE,reference_run:&PI_REFERENCE_RUN }
+        pi_equivalent:Some(value),reference_machine:&PI_REFERENCE_MACHINE,reference_run:&PI_REFERENCE_RUN,
+        docs:&benchset::benchmarks_docs()[benchmark.name()] }
 }
 fn main() {
     for raw in std::env::args().skip(1) {

@@ -1,6 +1,25 @@
 import CBenchset
 import Foundation
 
+private let benchmarkDocsEntries: [(id: UInt32, name: String, docs: [String: String])] = {
+    var count: UInt64 = 0
+    let entries = benchset_benchmarks_docs(&count)
+    return UnsafeBufferPointer(start: entries, count: Int(count)).map { entry in
+        (entry.benchmark, String(cString: entry.name),
+         ["EN": String(cString: entry.docs.en), "RU": String(cString: entry.docs.ru)])
+    }
+}()
+
+/// Documentation for every benchmark, keyed by catalog name and language.
+public let benchmarksDocs: [String: [String: String]] =
+    Dictionary(uniqueKeysWithValues: benchmarkDocsEntries.map { ($0.name, $0.docs) })
+private let benchmarkDocsByID = Dictionary(uniqueKeysWithValues: benchmarkDocsEntries.map { ($0.id, $0.docs) })
+
+/// Documentation in English and Russian, keyed by "EN" and "RU".
+public func benchmarkDocs(for benchmark: Benchmark) -> [String: String] {
+    benchmarkDocsByID[benchmark.rawValue]!
+}
+
 public enum Benchmark: UInt32 {
     case singleCore = 1
     case multiCore = 2
@@ -86,6 +105,8 @@ public struct BenchmarkResult {
     /// Throughput divided by Pi throughput, or Pi latency divided by latency. Present for
     /// completed results, including unstable ones; nil after failure/cancellation.
     public let piEquivalent: Double?
+    /// Documentation by language, available for every result status.
+    public var workloadDocs: [String: String] { benchmarkDocs(for: benchmark) }
     /// The shared calibration, available for every returned result status.
     public var referenceMachine: ReferenceMachine { piReferenceMachine }
     public var referenceRun: ReferenceRun {

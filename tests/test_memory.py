@@ -5,7 +5,7 @@ import json
 import pickle
 import sys
 from dataclasses import InitVar, asdict, dataclass, field, fields, replace
-from inspect import getfullargspec, unwrap
+from inspect import Parameter, getfullargspec, signature, unwrap
 from math import fsum
 from pathlib import Path
 from types import MappingProxyType
@@ -14,6 +14,7 @@ from typing import Any, List, Mapping, cast
 import pytest
 
 from benchset import (
+    BENCHMARKS_DOCS,
     MEMORY_BENCHMARKS,
     PI_MEMORY_REFERENCE_RUN,
     PI_REFERENCE_MACHINE,
@@ -202,12 +203,15 @@ class IndependentHookResult(BenchmarkResult):
 
 
 @pytest.mark.parametrize('benchmark', ['single_core', 'custom_cpu', 'memory_latency'])
-def test_dataclass_subclass_with_own_init_hook_keeps_only_its_data_fields(benchmark: str) -> None:
+def test_dataclass_subclass_with_own_init_hook_keeps_its_data_fields(benchmark: str) -> None:
     result = IndependentHookResult(benchmark, unit='cycles/s', reference_run=PI_REFERENCE_RUN)
     state = vars(pickle.loads(pickle.dumps(result)))
     assert state.keys() == {field.name for field in fields(result)}
     assert state['unit'] == 'cycles/s'
-    assert IndependentHookResult(**state) == result
+    assert state['docs'] == BENCHMARKS_DOCS.get(benchmark, {})
+    rebuilt = IndependentHookResult(**state)
+    assert rebuilt == result
+    assert rebuilt.docs == state['docs']
 
 
 @dataclass(frozen=True)
@@ -273,13 +277,20 @@ def test_slotted_dataclass_subclass_can_defer_benchmark_assignment() -> None:
         benchmark: str = field(init=False, repr=False, compare=False)
 
     draft = DraftResult(score=100.0, status='completed')
+    assert "status='completed'" in repr(draft)
+    assert draft.docs == {}
     object.__setattr__(draft, 'benchmark', 'single_core')
     assert draft.benchmark == 'single_core'
     assert draft.unit == 'iterations/s'
+    assert draft.docs == BENCHMARKS_DOCS['single_core']
 
 
 def test_result_constructor_keeps_dataclass_introspection_and_pickle_support() -> None:
-    assert getfullargspec(BenchmarkResult) == getfullargspec(unwrap(BenchmarkResult.__init__))
+    original = tuple(signature(unwrap(BenchmarkResult.__init__)).parameters.values())[1:]
+    public = signature(BenchmarkResult).parameters
+    assert tuple(public.values())[:-1] == original
+    assert public['docs'].kind == Parameter.KEYWORD_ONLY
+    assert getfullargspec(BenchmarkResult).args == getfullargspec(unwrap(BenchmarkResult.__init__)).args
     result = BenchmarkResult('memory_bandwidth')
     assert pickle.loads(pickle.dumps(result)) == result
     with pytest.raises(TypeError, match='unexpected keyword argument'):
@@ -324,6 +335,9 @@ def test_run_reads_memory_score_units_and_pi_equivalent(benchmark: str) -> None:
     result = run(benchmark, warmup_seconds=0.05, measurement_seconds=0.2, on_progress=events.append)
     assert result.success, result.reason
     assert result.reference_run is PI_MEMORY_REFERENCE_RUN
+    assert result.docs == BENCHMARKS_DOCS[benchmark]
+    assert result.unit in result.docs['EN']
+    assert all(event.docs == result.docs for event in events)
     assert result.iterations > 0
     assert result.elapsed_seconds >= result.measurement_seconds
     score = result.score
@@ -366,6 +380,8 @@ def test_cancelled_memory_run_counts_only_measurement_work(benchmark: str, phase
         measurement_seconds=10, on_progress=cancel_after_work,
     )
     assert result.status == events[-1].phase == 'cancelled'
+    assert result.docs == BENCHMARKS_DOCS[benchmark]
+    assert all(event.docs == result.docs for event in events)
     assert result.reference_run is PI_MEMORY_REFERENCE_RUN
     assert result.score is None
     assert result.pi_equivalent is None
@@ -392,6 +408,7 @@ def test_invalid_memory_window_retains_calibration(benchmark: str, unit: str) ->
     assert result.benchmark == benchmark
     assert result.unit == unit
     assert result.reference_run is PI_MEMORY_REFERENCE_RUN
+    assert result.docs == BENCHMARKS_DOCS[benchmark]
     assert result.reference_machine is PI_REFERENCE_MACHINE
     assert result.score is result.pi_equivalent is None
     assert result.iterations == 0
