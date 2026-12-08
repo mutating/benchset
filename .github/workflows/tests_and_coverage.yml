@@ -25,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         # setup-python provides Python 3.8 and 3.9 builds for Ubuntu 24.04.
-        os: [macos-15-intel, ubuntu-24.04, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
         python-version: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14', '3.14t', '3.15']
         include:
           - os: macos-15
@@ -124,7 +124,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-15, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -145,11 +145,8 @@ jobs:
           if-no-files-found: warn
 
   swift_coverage:
-    name: Swift coverage (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [macos-15, macos-15-intel]
+    name: Swift coverage (macos-15)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -177,7 +174,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: swift-coverage-${{ matrix.os }}
+          name: swift-coverage-macos-15
           path: |
             target/coverage/swift/*.json
             target/coverage/swift/*.txt
@@ -188,7 +185,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-15, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
