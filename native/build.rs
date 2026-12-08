@@ -49,6 +49,21 @@ fn reference_run(run: &reference::ReferenceRun) -> String {
     )
 }
 
+fn documentation() -> String {
+    catalog::benchmarks_docs()
+        .iter()
+        .map(|(name, docs)| {
+            format!(
+                "{}:{{\"EN\":{},\"RU\":{}}}",
+                quoted(name),
+                quoted(docs["EN"]),
+                quoted(docs["RU"])
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn main() {
     let machine = &reference::PI_REFERENCE_MACHINE;
     let benchmarks = catalog::BENCHMARKS
@@ -70,15 +85,29 @@ fn main() {
             )
         })
         .join(",");
-    let snapshot = format!(concat!(
-        "{{\"benchmarks\":[{}],\"memory_benchmarks\":[{}],\"default_warmup_seconds\":{:?},\"default_measurement_seconds\":{:?},",
+    let snapshot = format!(
+        concat!(
+        "{{\"benchmarks\":[{}],\"memory_benchmarks\":[{}],\"benchmarks_docs\":{{{}}},",
+        "\"default_warmup_seconds\":{:?},\"default_measurement_seconds\":{:?},",
         "\"reference_machine\":{{\"name\":{},\"short_name\":{},\"os_name\":{},\"os_version\":{},",
         "\"cpu_architecture\":{},\"memory_bytes\":{},\"cpu_cores\":{}}},",
         "\"reference_run\":{},\"memory_reference_run\":{}}}\n"
-    ), benchmarks, memory_benchmarks, catalog::DEFAULT_WARMUP_SECONDS, catalog::DEFAULT_MEASUREMENT_SECONDS,
-       quoted(machine.name), quoted(machine.short_name), quoted(machine.os_name), quoted(machine.os_version),
-       quoted(machine.cpu_architecture), machine.memory_bytes, machine.cpu_cores,
-       reference_run(&reference::PI_REFERENCE_RUN), reference_run(&reference::PI_MEMORY_REFERENCE_RUN));
+    ),
+        benchmarks,
+        memory_benchmarks,
+        documentation(),
+        catalog::DEFAULT_WARMUP_SECONDS,
+        catalog::DEFAULT_MEASUREMENT_SECONDS,
+        quoted(machine.name),
+        quoted(machine.short_name),
+        quoted(machine.os_name),
+        quoted(machine.os_version),
+        quoted(machine.cpu_architecture),
+        machine.memory_bytes,
+        machine.cpu_cores,
+        reference_run(&reference::PI_REFERENCE_RUN),
+        reference_run(&reference::PI_MEMORY_REFERENCE_RUN)
+    );
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("benchset-metadata.json");
     fs::write(&path, snapshot).unwrap();
     let mut encoded_path = String::new();

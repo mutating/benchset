@@ -9,11 +9,10 @@ core. Python and Swift are thin bindings to its C ABI. They handle language
 types, callbacks, signals and native-handle lifetimes without reimplementing
 benchmark rules. The C ABI supports both static and dynamic linking.
 
-Benchmark identities, default durations and calibration are also defined in
-Rust. Native builds generate the Python package's `_metadata.json` from those
-definitions; it is a generated data snapshot, not a second implementation.
-This keeps imports, metadata inspection and CLI help available without loading
-the native library. Update Rust sources rather than editing that snapshot.
+Rust defines benchmark names, English and Russian workload documentation, default durations and
+calibration. Native builds export those definitions to the Python package's
+`_metadata.json`. This snapshot keeps imports, metadata inspection and CLI
+help available without loading the native library.
 
 The CPU suite contains **`single_core`** (one computational worker) and
 **`multi_core`** (all available computational workers). Both execute the same
@@ -232,7 +231,33 @@ iterations in that phase. Dispatch UI updates to the UI thread yourself and
 return promptly. A Python callback exception cancels the workload and produces
 a failed result; it does not propagate through C.
 
-`run_all()` returns an immutable `SuiteResult`, with `results` (a tuple of
+The read-only `benchset.BENCHMARKS_DOCS` catalog is available without loading
+the native library. Read `BENCHMARKS_DOCS['memory_latency']['RU']` before a run,
+`progress.docs['RU']` in the progress callback, or `result.docs['RU']` from a
+result. Each progress event and result has its own dictionary with both
+`EN` and `RU` for known benchmarks, including failed and cancelled runs.
+Runs rejected for an unknown benchmark preserve the caller's name and have
+an empty `docs` dictionary.
+The `Progress` and `BenchmarkResult` constructors accept `docs` by keyword
+when restoring saved snapshot fields.
+If a custom name resolves to a workload with different spelling, snapshots
+use the workload's catalog name. Manually constructed snapshots and
+`dataclasses.replace` look up documentation by the supplied spelling.
+Existing dataclass subclasses that define their own field named `docs` share
+the new field name. Their positional constructor and pickle field order can
+change where that name coincides with the inherited field.
+The standard dataclass decorator supports restoring the field order of old
+protocol 0 and 1 pickles. Cooperative `__init_subclass__` hooks also prepare
+snapshot readers for custom class builders.
+Before upgrading, re-export protocol 2 or 3 archives that used the default
+allocator with nonempty `__getnewargs_ex__` keyword arguments using protocol
+4 or newer. The standard slotted archive stores catalog docs alongside its
+historical positional state. A custom `__getstate__` controls which docs are
+written to its archive. Use a named `docs` field for structured records.
+Restore `docs` explicitly in `__setstate__` when encoding the record as text
+or bytes or replacing the description in a custom positional format.
+
+`run_all()` returns a `SuiteResult`, with `results` (a tuple of
 individual results in execution order) and `aggregated_scores: AggregatedScores`.
 The current aggregate is `pi_equivalent: Optional[float]`; see
 [Full-suite score](#full-suite-score) for its calculation and availability.
@@ -367,11 +392,12 @@ it takes longer than the 10 ms polling interval or crosses the phase deadline.
 A final interval shorter than one second is merged into the preceding interval
 when one exists, so a single batch does not dominate the stability estimate.
 
-The immutable Python result contains:
+The Python result contains:
 
 | Field | Meaning |
 |---|---|
 | `benchmark`, `version` | Name and benchmark/library version |
+| `docs` | Workload documentation keyed by `EN` and `RU`, also included in `dataclasses.asdict`. |
 | `status`, `success`, `reason` | `completed`, `cancelled` or `failed`; explanation on failure |
 | `score`, `unit` | `iterations/s`, `GB/s` or `ns/access` by benchmark. Completed results have a score. |
 | `pi_equivalent` | Double-precision throughput ratio to the Pi, or Pi latency divided by measured latency |
@@ -430,9 +456,8 @@ select a series by benchmark ID, and `benchset_benchmark_unit` for its unit.
 The unqualified run and result getters select the CPU series.
 
 Rust callers that construct `BenchmarkResult` with a struct literal must add
-the new `pi_equivalent`, `reference_machine` and `reference_run` fields. This
-source change follows from extending the public result struct; callers that
-obtain results from benchmark functions keep their existing call signatures.
+`pi_equivalent`, `reference_machine`, `reference_run` and
+`docs: &benchset::benchmarks_docs()[benchmark.name()]`.
 
 Every multiplier is a double-precision value. It is available for completed
 results, including unstable ones. Failed/cancelled results have no multiplier:
@@ -529,7 +554,7 @@ pinned release toolchain described under [Publishing](#publishing).
 
 ```toml
 [dependencies]
-benchset = "0.0.11"
+benchset = "0.0.12"
 # For changes from a local source checkout, use:
 # benchset = { path = "../benchset" }
 ```
@@ -539,6 +564,7 @@ use benchset::{run, Benchmark, Cancellation, Options};
 let cancellation = Cancellation::default();
 let result = run(Benchmark::MultiCore, Options::default(), &cancellation,
                  |progress| println!("{:?}: {}", progress.phase, progress.fraction));
+println!("{}", result.docs["RU"]);
 if let (Some(score), Some(equivalent)) = (result.score, result.pi_equivalent) {
     println!("{score:.3} iterations/s, {equivalent:.3} x {}", result.reference_machine.short_name);
 } else {
@@ -563,6 +589,11 @@ cancelled, it stays cancelled; create a fresh token for a subsequent uncancelled
 call. The suite uses the same token across both benchmarks. A short runnable
 example is in `examples/native/rust.rs`.
 
+The static map is available through `benchset::benchmarks_docs()`, so
+`benchset::benchmarks_docs()["multi_core"]["RU"]` works before starting a run.
+Use `&benchset::benchmarks_docs()[benchmark.name()]` with the `Benchmark` passed
+to the suite progress callback.
+
 ## Embed through C ABI
 
 Download the archive for the target OS/architecture from GitHub Releases, or
@@ -585,14 +616,14 @@ config.benchmark = BENCHSET_MULTI_CORE;
 BenchsetHandle *handle = benchset_create();
 if (handle) {
     benchset_run(handle, &config, callback, context);
-    BenchsetResultV3 result;
-    if (benchset_result_v3(handle, &result, sizeof(result))) {
-        const BenchsetReferenceMachine *machine = result.reference_machine;
-        const BenchsetReferenceRun *reference = result.reference_run;
-        /* machine and reference are available even after failure/cancellation. */
+    BenchsetResultV4 result;
+    if (benchset_result_v4(handle, &result, sizeof(result))) {
+        const BenchsetReferenceMachine *machine = result.base.reference_machine;
+        const BenchsetReferenceRun *reference = result.base.reference_run;
+        puts(result.docs->ru);
         printf("Reference: %s, warmup %.0f s\n", machine->name, reference->warmup_seconds);
-        if (result.base.base.status == BENCHSET_COMPLETED && result.base.has_pi_equivalent) {
-            /* result.base.base.score is iterations/s; result.base.pi_equivalent is a multiplier. */
+        if (result.base.base.base.status == BENCHSET_COMPLETED && result.base.base.has_pi_equivalent) {
+            printf("%g iterations/s\n", result.base.base.base.score);
         }
         /* The metadata pointers remain valid after benchset_free(handle). */
     }
@@ -616,6 +647,8 @@ After the call, `benchset_suite_result(handle, &suite, sizeof(suite))`
 fills a `BenchsetSuiteResult` with `results`, `result_count` and
 `aggregated_scores`, returning 1 on success or 0 if the getter fails.
 The immutable result array is borrowed until the handle is freed.
+Use `benchset_suite_result_v2` with `BenchsetSuiteResultV2` to read an array of
+`BenchsetResultV4` entries, each with its own `docs` pointer.
 Check `suite.aggregated_scores.has_pi_equivalent` before reading its
 `pi_equivalent` value. Read individual results with `benchset_suite_result_at`
 (V3 format), and diagnostics with `benchset_suite_sample` and
@@ -671,8 +704,9 @@ the supported 64-bit platforms.
 
 The C metadata types are `BenchsetReferenceMachine`, `BenchsetReferenceRun`
 and `BenchsetReferenceBenchmarkResult`. `BenchsetReferenceRun.result_count`
-gives the length of the series. Retrieve its entries with
-`benchset_reference_result_for(result.base.base.benchmark, index, &entry, sizeof(entry))`.
+gives the length of the series. For the `BenchsetResultV4 result` shown above,
+retrieve its entries with
+`benchset_reference_result_for(result.base.base.base.benchmark, index, &entry, sizeof(entry))`.
 Indices are zero-based. The unqualified reference run and result getters read
 the CPU series.
 
@@ -680,6 +714,18 @@ Use `benchset_benchmark_id` for UTF-8 names or `benchset_benchmark_match_catalog
 for a caller-supplied comparison. Either lookup returns the ID to use in
 `BenchsetConfig`. `benchset_benchmark_match` handles the CPU suite and falls back
 to `multi_core` in execution mode.
+
+`benchset_benchmarks_docs(&count)` returns the catalog as an array of
+`BenchsetBenchmarkDocsEntry` records with benchmark names, IDs and docs.
+`benchset_benchmark_docs(benchmark)` looks up the same docs by ID and returns
+`NULL` for an unknown ID. The `en` and `ru` fields contain UTF-8 strings.
+A V4 result's `docs` points to its workload's catalog entry even on
+cancellation or failure. A rejected request with an unknown workload has a
+null `docs` pointer.
+When a configured suite rejects the copied ABI header, its V4 result carries
+the selected workload and its docs. Legacy views retain the historical
+`BENCHSET_SINGLE_CORE` fallback in this case.
+Catalog entries and their strings are valid for the loaded library's lifetime.
 
 When statically linking Rust into a foreign application, system libraries may
 also be required. Obtain their list with
@@ -701,7 +747,7 @@ the same repository. Rust is not required by the consumer.
 For a Swift manifest, add:
 
 ```swift
-.package(url: "https://github.com/mutating/benchset.git", .exact("0.0.11"))
+.package(url: "https://github.com/mutating/benchset.git", .exact("0.0.12"))
 ```
 
 Add `.product(name: "Benchset", package: "benchset")` to your target's
@@ -721,6 +767,7 @@ let runner = BenchmarkRunner()
 let result = try runner.run(.multiCore, warmupSeconds: 120, measurementSeconds: 60) {
     progress in print(progress.fraction)
 }
+if let text = result.workloadDocs["RU"] { print(text) }
 if let score = result.score, let equivalent = result.piEquivalent {
     print("\(score) \(result.unit), \(equivalent) x \(result.referenceMachine.shortName)")
 } else {
@@ -728,7 +775,7 @@ if let score = result.score, let equivalent = result.piEquivalent {
 }
 print(result.referenceRun.startedAt, result.referenceRun.warmupSeconds)
 let suite = try runner.runAll(warmupSeconds: 120, measurementSeconds: 60) { benchmark, progress in
-    print(benchmark, progress.fraction)
+    print(benchmarkDocs(for: benchmark)["RU"] ?? "", progress.fraction)
 }
 if let fullPi = suite.aggregatedScores.piEquivalent {
     print("Full Pi equivalent: \(fullPi) x pi")
@@ -738,6 +785,10 @@ if let fullPi = suite.aggregatedScores.piEquivalent {
 // suite.results contains the individual BenchmarkResult values in order.
 // Another thread may call runner.cancel() while run or runAll is active.
 ```
+
+The global `benchmarksDocs` dictionary is keyed by benchmark name and language.
+Read `benchmarksDocs["multi_core"]?["RU"]` before a run or pass the current
+`Benchmark` to `benchmarkDocs(for:)` in the suite progress callback.
 
 `runAll` keeps the runner reserved across both benchmarks; cancellation also
 applies between benchmarks through the native suite's cancellation token.

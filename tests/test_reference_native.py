@@ -143,3 +143,11 @@ def test_public_native_consumers(tmp_path: Path, source: str, message: str) -> N
     result = compile_and_run_consumer(ROOT / 'tests' / 'native' / source,
                                       ROOT / 'include', library, tmp_path)
     assert result.stdout.strip() == message
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='ELF symbol lookup is specific to Linux')
+def test_suite_keeps_its_symbols_in_its_own_library_image(tmp_path: Path) -> None:
+    library = ROOT / 'benchset' / '_native' / 'libbenchset.so'
+    result = compile_and_run_consumer(ROOT / 'tests/native/suite_symbols.c', ROOT / 'include', library, tmp_path,
+                                      extra_link_args=('-Wl,--export-dynamic', '-ldl'))
+    assert result.stdout.strip() == 'C suite uses its own library image'

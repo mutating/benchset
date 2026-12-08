@@ -26,10 +26,12 @@ def test_result_reference_public_type_contract(
         assert not result.stdout
     else:
         errors = result.stdout.splitlines()
-        assert len(errors) == 5, result.stdout
+        assert len(errors) == 7, result.stdout
         assert sum('[assignment]' in error for error in errors) == 2
         assert sum('[arg-type]' in error for error in errors) == 2
         assert any('"reference_machine"' in error and 'read-only' in error and '[misc]' in error for error in errors)
+        for model in ('BenchmarkResult', 'Progress'):
+            assert any(f'"{model}" has no attribute "dcos"' in error and '[attr-defined]' in error for error in errors)
 
 
 def test_positive_result_reference_consumer_imports_without_native_code() -> None:

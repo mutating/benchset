@@ -256,7 +256,8 @@ fn public_suite_progress_cancellation_and_invalid_duration() {
         BENCHMARKS
     );
     assert!(result.aggregated_scores.pi_equivalent.is_some());
-    for ((_, progress), result) in completed.iter().zip(&result.results) {
+    for ((benchmark, progress), result) in completed.iter().zip(&result.results) {
+        assert!(std::ptr::eq(result.docs, benchmark.docs()));
         assert_eq!(result.warmup_seconds, options.warmup.as_secs_f64());
         assert_eq!(
             result.measurement_seconds,
@@ -279,5 +280,13 @@ fn public_suite_progress_cancellation_and_invalid_duration() {
     assert_eq!(result.results[0].status, Status::Completed);
     assert_eq!(result.results[1].status, Status::Cancelled);
     assert_eq!(result.results[1].iterations, 0);
+    assert!(std::ptr::eq(
+        result.results[0].docs,
+        Benchmark::SingleCore.docs()
+    ));
+    assert!(std::ptr::eq(
+        result.results[1].docs,
+        Benchmark::MultiCore.docs()
+    ));
     assert!(result.aggregated_scores.pi_equivalent.is_none());
 }

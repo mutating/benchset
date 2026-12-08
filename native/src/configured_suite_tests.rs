@@ -198,6 +198,30 @@ fn configuration_abort_preserves_empty_or_completed_prefix() {
             assert_eq!(result.result_count, u64::from(abort_at - 1));
             assert_eq!(result.aggregated_scores.has_pi_equivalent, 0);
             assert!(benchset_suite_reason(suite.0, result.result_count).is_null());
+            let mut documented = MaybeUninit::<CSuiteResult<CResultV4>>::uninit();
+            assert_eq!(
+                benchset_suite_result_v2(
+                    suite.0,
+                    documented.as_mut_ptr(),
+                    size_of::<CSuiteResult<CResultV4>>() as u32,
+                ),
+                1
+            );
+            let documented = documented.assume_init();
+            assert_eq!(documented.result_count, result.result_count);
+            assert_eq!(documented.aggregated_scores.has_pi_equivalent, 0);
+            if abort_at == 2 {
+                assert!(!documented.results.is_null());
+                let retained = &*documented.results;
+                assert_eq!(
+                    retained.base.base.base.benchmark,
+                    Benchmark::SingleCore as u32
+                );
+                assert_eq!(
+                    retained.docs,
+                    super::super::config::benchset_benchmark_docs(Benchmark::SingleCore as u32)
+                );
+            }
             // A broken single-use guard must fail quickly rather than start
             // the real benchmark during this regression check.
             let mut repeated = config();
@@ -386,39 +410,123 @@ fn suite_reads_config_again_after_observation() {
 /// field. Reject its copy before interpreting any duration or running a child.
 #[test]
 fn configured_suite_revalidates_the_copied_header() {
-    unsafe extern "C" fn invalidate(_: u32, config: *mut Config, user: *mut c_void) -> u32 {
-        if *user.cast::<bool>() {
-            (*config).abi_version += 1;
-        } else {
-            (*config).struct_size -= 1;
+    struct HeaderCase {
+        change_abi: bool,
+        observed: Vec<(u32, Option<(CResultV3, CResultV4)>)>,
+    }
+    unsafe extern "C" fn invalidate(benchmark: u32, config: *mut Config, user: *mut c_void) -> u32 {
+        if benchmark == Benchmark::MultiCore as u32 {
+            if (*user.cast::<HeaderCase>()).change_abi {
+                (*config).abi_version += 1;
+            } else {
+                (*config).struct_size -= 1;
+            }
         }
         1
     }
 
-    for mut change_abi in [true, false] {
+    unsafe extern "C" fn observe(benchmark: u32, handle: *const Handle, user: *mut c_void) -> u32 {
+        let mut legacy = MaybeUninit::<CResultV3>::uninit();
+        let mut documented = MaybeUninit::<CResultV4>::uninit();
+        let available =
+            benchset_result_v3(handle, legacy.as_mut_ptr(), size_of::<CResultV3>() as u32) == 1
+                && benchset_result_v4(
+                    handle,
+                    documented.as_mut_ptr(),
+                    size_of::<CResultV4>() as u32,
+                ) == 1;
+        (*user.cast::<HeaderCase>()).observed.push((
+            benchmark,
+            available.then(|| (legacy.assume_init(), documented.assume_init())),
+        ));
+        0
+    }
+
+    for change_abi in [true, false] {
         let suite = Suite(benchset_suite_create());
+        let mut case = HeaderCase {
+            change_abi,
+            observed: Vec::new(),
+        };
+        let mut ran = Vec::new();
         unsafe {
-            benchset_suite_cancel(suite.0);
             assert_eq!(
-                benchset_run_all_configured(
+                execute_suite_ffi(
                     suite.0,
                     &config(),
                     None,
-                    None,
+                    Some(observe),
                     Some(invalidate),
-                    ptr::addr_of_mut!(change_abi).cast()
+                    ptr::addr_of_mut!(case).cast(),
+                    &mut |benchmark, options, cancellation, _| {
+                        ran.push(benchmark);
+                        completed(benchmark, options, cancellation)
+                    },
                 ),
                 Status::Failed as u32
             );
-            let result = summary(suite.0);
-            assert_eq!(result.result_count, 1);
-            assert_eq!((*result.results).base.base.status, Status::Failed as u32);
+            assert_eq!(ran, [Benchmark::SingleCore]);
+            assert_eq!(case.observed.len(), 2);
+            let (id, views) = &case.observed[1];
+            let id = *id;
+            let (legacy, child) = views.as_ref().expect("both child views");
+            let historical_id = Benchmark::SingleCore as u32;
+            assert_eq!(id, Benchmark::MultiCore as u32);
+            assert_eq!(legacy.base.base.benchmark, historical_id);
+            assert_eq!(child.base.base.base.benchmark, id);
+            assert_eq!(child.base.base.base.status, Status::Failed as u32);
             assert_eq!(
-                (*result.results).base.base.measurement_seconds,
+                child.base.base.base.measurement_seconds,
                 DEFAULT_MEASUREMENT_SECONDS
             );
             assert_eq!(
-                std::ffi::CStr::from_ptr(benchset_suite_reason(suite.0, 0)).to_bytes(),
+                child.docs,
+                super::super::config::benchset_benchmark_docs(id)
+            );
+
+            let mut legacy = MaybeUninit::<CSuiteResult>::uninit();
+            let mut indexed = MaybeUninit::<CResultV3>::uninit();
+            assert_eq!(
+                benchset_suite_result(
+                    suite.0,
+                    legacy.as_mut_ptr(),
+                    size_of::<CSuiteResult>() as u32
+                ),
+                1
+            );
+            let legacy = legacy.assume_init();
+            assert_eq!(legacy.result_count, 2);
+            assert!(!legacy.results.is_null());
+            assert_eq!((*legacy.results.add(1)).base.base.benchmark, historical_id);
+            assert_eq!(
+                benchset_suite_result_at(
+                    suite.0,
+                    1,
+                    indexed.as_mut_ptr(),
+                    size_of::<CResultV3>() as u32
+                ),
+                1
+            );
+            assert_eq!(indexed.assume_init().base.base.benchmark, historical_id);
+
+            let mut result = MaybeUninit::<CSuiteResult<CResultV4>>::uninit();
+            assert_eq!(
+                benchset_suite_result_v2(
+                    suite.0,
+                    result.as_mut_ptr(),
+                    size_of::<CSuiteResult<CResultV4>>() as u32
+                ),
+                1
+            );
+            let result = result.assume_init();
+            assert_eq!(result.result_count, 2);
+            assert!(!result.results.is_null());
+            let failed = &*result.results.add(1);
+            assert_eq!(failed.base.base.base.benchmark, id);
+            assert_eq!(failed.base.base.base.status, Status::Failed as u32);
+            assert_eq!(failed.docs, child.docs);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(benchset_suite_reason(suite.0, 1)).to_bytes(),
                 b"incompatible C ABI/config size"
             );
         }

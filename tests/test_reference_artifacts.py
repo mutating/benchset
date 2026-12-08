@@ -28,7 +28,11 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import pytest
 
-from scripts.check_source_install import INSTALLED_API_CHECK, verify_cli
+from scripts.check_source_install import (
+    INSTALLED_API_CHECK,
+    INSTALLED_API_CHECK_ARGUMENT,
+    verify_cli,
+)
 
 if TYPE_CHECKING:
     import benchset
@@ -199,7 +203,8 @@ raise SystemExit(cli.main(['--warmup=0', '--duration=.05']))
     console = venv / ('Scripts/benchset.exe' if os.name == 'nt' else 'bin/benchset')
     assert calls[0] == ([sys.executable, '-m', 'venv', str(venv)], {'check': True})
     assert calls[1][0] == [str(python), '-m', 'pip', 'install', str(ROOT)]
-    assert calls[2][0] == [str(python), '-c', INSTALLED_API_CHECK]
+    assert calls[2][0] == [str(python), '-c', INSTALLED_API_CHECK_ARGUMENT]
+    assert calls[2][0][-1].isascii()
     assert calls[3][0] == [str(console), '--warmup', '0', '--duration', '0.05']
     assert calls[4][0] == [str(python), '-m', 'benchset', '--warmup', '0', '--duration', '0.05']
     assert calls[5][0] == [str(python), '-m', 'pip', 'check']
@@ -318,6 +323,33 @@ fn main() {
     assert_eq!(benchset::BENCHMARKS.map(|benchmark| benchmark.name()), ["single_core", "multi_core"]);
     assert_eq!(Options::default().warmup.as_secs_f64(), benchset::DEFAULT_WARMUP_SECONDS);
     assert_eq!(Options::default().measurement.as_secs_f64(), benchset::DEFAULT_MEASUREMENT_SECONDS);
+    let docs = benchset::benchmarks_docs();
+    assert_eq!(docs.len(), 4);
+    for name in ["single_core", "multi_core", "memory_bandwidth", "memory_latency"] {
+        assert_eq!(docs[name].keys().copied().collect::<Vec<_>>(), ["EN", "RU"]);
+    }
+    assert!(docs["memory_latency"]["EN"].contains("dependent read"));
+    assert!(docs["memory_latency"]["RU"].contains("зависимого чтения"));
+
+    let stop = Cancellation::default();
+    let mut active_docs = None;
+    let documented_suite = benchset::run_all(
+        Options { warmup: Duration::from_secs(10), measurement: Duration::from_millis(50) },
+        &stop,
+        |benchmark, progress| {
+            if matches!(progress.phase, benchset::Phase::Warmup | benchset::Phase::Measurement) {
+                assert_eq!(benchmark, Benchmark::SingleCore);
+                active_docs = Some(&docs[benchmark.name()]);
+                stop.cancel();
+            }
+        },
+    );
+    assert_eq!(documented_suite.results.len(), 1);
+    let child = &documented_suite.results[0];
+    assert_eq!(child.status, Status::Cancelled);
+    assert_eq!(active_docs, Some(child.docs));
+    assert_eq!(child.docs, &docs["single_core"]);
+
     let cancelled = Cancellation::default();
     assert!(!cancelled.is_cancelled());
     cancelled.cancel();
@@ -359,6 +391,7 @@ fn main() {
                          &Cancellation::default(), inspect_progress);
         assert_eq!(result.status, Status::Completed, "{}", result.reason);
         assert_eq!(result.benchmark, benchmark);
+        assert_eq!(result.docs, &docs[benchmark.name()]);
         assert!(std::ptr::eq(result.reference_run, memory));
         assert!(std::ptr::eq(result.reference_machine, machine));
         let rate = result.iterations as f64 / result.elapsed_seconds;
@@ -754,12 +787,46 @@ def test_installed_api_check_visits_all_workloads_and_accepts_only_exact_no_work
     monkeypatch.setattr(ctypes, 'CDLL', ctypes.CDLL)
     workloads = ['single_core', 'multi_core', 'memory_bandwidth', 'memory_latency']
     if target is None:
-        exec(INSTALLED_API_CHECK, {})
+        original = benchset.BenchmarkRunner.run
+
+        def start_in_measurement(runner: benchset.BenchmarkRunner, name: str, **options: Any) -> benchset.BenchmarkResult:
+            options.update(warmup_seconds=0, measurement_seconds=10)
+            return original(runner, name, **options)
+
+        monkeypatch.setattr(benchset.BenchmarkRunner, 'run', start_in_measurement)
+        scope: Dict[str, Any] = {}
+        exec(INSTALLED_API_CHECK_ARGUMENT, scope)
         assert calls == workloads
+        assert scope['events'][0].phase == 'measurement'
     else:
         with pytest.raises(AssertionError):
-            exec(INSTALLED_API_CHECK, {})
+            exec(INSTALLED_API_CHECK_ARGUMENT, {})
         assert calls == workloads[:max(2, workloads.index(target) + 1)]
+
+
+def test_installed_api_check_rejects_empty_progress_docs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import ctypes  # noqa: PLC0415
+
+    from benchset._native import CProgress, Native  # noqa: PLC0415
+
+    original = Native.progress
+
+    def erase_docs(name: str, value: CProgress) -> benchset.Progress:
+        event = original(name, value)
+        event.docs.clear()
+        return event
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Native, 'progress', staticmethod(erase_docs))
+    monkeypatch.setattr(ctypes, 'CDLL', ctypes.CDLL)
+    scope: Dict[str, Any] = {}
+    with pytest.raises(AssertionError):
+        exec(INSTALLED_API_CHECK, scope)
+    assert scope['cancelled'].status == 'cancelled'
+    assert scope['events']
+    assert all(not event.docs for event in scope['events'])
 
 
 @pytest.fixture
@@ -861,6 +928,9 @@ def test_sdist_builds_an_installable_wheel_with_api_and_both_cli_entrypoints(
         metadata = json.loads(package.read('benchset/_metadata.json'))
         assert metadata['reference_machine']['cpu_cores'] == 4
         assert metadata['memory_reference_run'] == calibration['memory']['run']
+        assert metadata['benchmarks_docs'] == json.loads(
+            (ROOT / 'benchset/_metadata.json').read_text(encoding='utf-8'),
+        )['benchmarks_docs']
     virtualenv = tmp_path / 'venv'
     venv.EnvBuilder(with_pip=True, symlinks=os.name != 'nt').create(virtualenv)
     python = virtualenv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
@@ -869,7 +939,7 @@ def test_sdist_builds_an_installable_wheel_with_api_and_both_cli_entrypoints(
     consumer = tmp_path / 'consumer'
     consumer.mkdir()
     # Every subprocess runs outside both source trees with no PYTHONPATH.
-    execute([str(python), '-c', INSTALLED_API_CHECK], consumer, environment)
+    execute([str(python), '-c', INSTALLED_API_CHECK_ARGUMENT], consumer, environment)
     installed_path = execute([str(python), '-c', 'import benchset; print(benchset.__file__)'],
                              consumer, environment).strip()
     assert virtualenv.resolve() in Path(installed_path).resolve().parents
@@ -953,6 +1023,36 @@ def test_unpacked_native_zip_links_its_public_header_and_library(
     """
     from tests.test_reference_native import compile_and_run_consumer  # noqa: PLC0415
 
+    readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+    lookup = re.search(r'`(benchset_reference_result_for\(result\.[^`\n]+\))`', readme)
+    assert lookup is not None
+    documented_example = tmp_path / 'documented-lookup.c'
+    documented_example.write_text('''
+#include "benchset.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    BenchsetConfig config;
+    assert(benchset_default_config(&config));
+    config.benchmark = BENCHSET_MEMORY_LATENCY;
+    config.measurement_seconds = 0;
+    BenchsetHandle *handle = benchset_create();
+    assert(handle);
+    assert(benchset_run(handle, &config, NULL, NULL) == BENCHSET_FAILED);
+    BenchsetResultV4 result;
+    assert(benchset_result_v4(handle, &result, sizeof(result)));
+    benchset_free(handle);
+    uint64_t index = 0;
+    BenchsetReferenceBenchmarkResult entry;
+    assert(''' + lookup.group(1) + ''');
+    assert(strcmp(entry.benchmark, "memory_bandwidth") == 0);
+    puts("Documented V4 lookup passed");
+    return 0;
+}
+''', encoding='utf-8')
+
     extra: Tuple[str, ...]
     # Keep the matrix in one test so xdist also builds this native ZIP only once.
     for linkage in ('dynamic', 'static'):
@@ -971,8 +1071,10 @@ def test_unpacked_native_zip_links_its_public_header_and_library(
         for source, message in (
             ('tests/native/reference.c', 'C ABI 1 reference smoke passed'),
             ('tests/native/reference.cpp', 'C++ ABI 1 reference smoke passed'),
+            ('tests/native/suite.c', 'C full suite smoke passed'),
             ('tests/native/legacy_v1.c', 'legacy ABI 1 consumer remains compatible'),
             ('tests/native/legacy_v2.c', 'legacy V2 result consumer remains compatible'),
+            (str(documented_example), 'Documented V4 lookup passed'),
             ('examples/native/c.c', 'Reference: Raspberry Pi 5 Model B Rev 1.0 (pi)'),
         ):
             directory = tmp_path / linkage / Path(source).name
@@ -1040,16 +1142,29 @@ def test_unpacked_swift_package_public_consumer_and_both_xcframework_slices(  # 
         for name in ('benchset_reference_machine', 'benchset_reference_run',
                      'benchset_reference_result', 'benchset_result_v2', 'benchset_result_v3',
                      'benchset_reference_run_for', 'benchset_reference_result_for',
-                     'benchset_benchmark_unit', 'benchset_benchmark_match_catalog'):
+                     'benchset_benchmark_unit', 'benchset_benchmark_match_catalog',
+                     'benchset_benchmarks_docs', 'benchset_benchmark_docs',
+                     'benchset_result_v4', 'benchset_suite_result_v2'):
             assert '_' + name in exported, (architecture, name)
     consumer = tmp_path / 'consumer-π'
     (consumer / 'Sources/Consumer').mkdir(parents=True)
+    descriptions = consumer / 'Sources/HostDescriptions'
+    descriptions.mkdir(parents=True)
+    (descriptions / 'Descriptions.swift').write_text('''
+import Benchset
+extension Benchmark {
+    public var docs: [String: String] { ["EN": "Host documentation"] }
+}
+extension BenchmarkResult {
+    public var docs: [String: String] { benchmark.docs }
+}
+''', encoding='utf-8')
     (consumer / 'Package.swift').write_text(
         '// swift-tools-version:5.3\nimport PackageDescription\n'
         'let package = Package(name: "Consumer", platforms: [.macOS(.v10_12)], '
         'dependencies: [.package(path: ' + json.dumps(str(package), ensure_ascii=False) + ')], '
-        'targets: [.target(name: "Consumer", dependencies: '
-        '[.product(name: "Benchset", package: "Benchset")])])\n',
+        'targets: [.target(name: "HostDescriptions", dependencies: [.product(name: "Benchset", package: "Benchset")]), '
+        '.target(name: "Consumer", dependencies: ["HostDescriptions", .product(name: "Benchset", package: "Benchset")])])\n',
         encoding='utf-8',
     )
     example = (ROOT / 'examples/native/swift.swift').read_text(encoding='utf-8')
@@ -1057,6 +1172,7 @@ def test_unpacked_swift_package_public_consumer_and_both_xcframework_slices(  # 
     source = '''
 import Benchset
 import Dispatch
+import HostDescriptions
 
 // Existing clients can exhaustively handle the original public error cases.
 func describeLegacyError(_ error: BenchsetError) -> String {
@@ -1069,6 +1185,12 @@ func describeLegacyError(_ error: BenchsetError) -> String {
 precondition(describeLegacyError(.alreadyRunning) == "busy")
 precondition(describeLegacyError(.allocationFailed) == "allocation")
 precondition(describeLegacyError(.resultUnavailable) == "result")
+let docs: [String: [String: String]] = benchmarksDocs
+precondition(Benchmark.singleCore.docs == ["EN": "Host documentation"])
+precondition(benchmarkDocs(for: .singleCore) == docs["single_core"])
+precondition(docs.count == 4)
+precondition(docs["memory_latency"]?["EN"]?.contains("dependent read") == true)
+precondition(docs["memory_latency"]?["RU"]?.contains("зависимого чтения") == true)
 
 // Invalid timing exercises the public suite surface without doing benchmark work.
 let suite: SuiteResult = try BenchmarkRunner().runAll(warmupSeconds: -1, measurementSeconds: 0.05)
@@ -1078,19 +1200,24 @@ let suiteEquivalent: Double? = suiteScores.piEquivalent
 precondition(suiteResults.count == 1 && suiteResults[0].benchmark == .singleCore)
 precondition(!suiteResults[0].success && suiteEquivalent == nil)
 precondition(SuiteResult(results: suiteResults).aggregatedScores.piEquivalent == nil)
+precondition(suiteResults[0].docs == ["EN": "Host documentation"])
+precondition(suiteResults[0].workloadDocs == docs["single_core"])
+precondition(Set(suiteResults[0].workloadDocs.keys) == ["EN", "RU"])
 
-// Neither run() nor a validation failure needs to initialize the lazy Swift
-// metadata globals. First access happens concurrently inside a live callback.
+// First access to the Swift calibration globals happens concurrently inside a live callback.
 let coldRunner = BenchmarkRunner()
 let coldFailure = try coldRunner.run(.singleCore, warmupSeconds: -1, measurementSeconds: 0.05)
 precondition(!coldFailure.success)
 var observedReference = false
-let coldCancelled = try coldRunner.run(.singleCore, warmupSeconds: 10, measurementSeconds: 1) { progress in
+var activeDocs: [String: String]?
+let coldCancelled = try coldRunner.runAll(warmupSeconds: 10, measurementSeconds: 1) { benchmark, progress in
     precondition(progress.workers >= 1 && (0...1).contains(progress.fraction))
     precondition(progress.phaseElapsedSeconds >= 0)
     precondition(progress.phaseDurationSeconds == (progress.phase == 1 ? 10 : 1))
     print("Progress", progress.iterations)
     if progress.phase == 1 || progress.phase == 2 {
+        precondition(benchmark == .singleCore)
+        activeDocs = benchmarkDocs(for: benchmark)
         observedReference = true
         DispatchQueue.concurrentPerform(iterations: 8) { _ in
             let machine: ReferenceMachine = coldFailure.referenceMachine
@@ -1100,7 +1227,9 @@ let coldCancelled = try coldRunner.run(.singleCore, warmupSeconds: 10, measureme
         coldRunner.cancel()
     }
 }
-precondition(observedReference && coldCancelled.status == 1)
+precondition(observedReference && coldCancelled.results.count == 1)
+precondition(coldCancelled.results[0].status == 1)
+precondition(activeDocs == coldCancelled.results[0].workloadDocs && activeDocs == docs["single_core"])
 ''' + example + '''
 print("Example outcome", result.status)
 let typedMachine: ReferenceMachine = machine
@@ -1119,6 +1248,7 @@ let scores = Dictionary(uniqueKeysWithValues: reference.results.map { ($0.benchm
 precondition(scores == ["single_core": 47231.227029007096, "multi_core": 181953.17419139884])
 func expectMeasurementOutcome(_ result: BenchmarkResult, unit: String, referenceScore: Double,
                               warmup: Double, measurement: Double) {
+    precondition(!result.workloadDocs.isEmpty && result.workloadDocs == benchmarkDocs(for: result.benchmark))
     precondition(result.workers >= 1 && result.elapsedSeconds >= 0)
     precondition(result.unit == unit)
     precondition(result.warmupSeconds == warmup && result.measurementSeconds == measurement)

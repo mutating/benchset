@@ -1,12 +1,21 @@
 """Preserve canonical public string operands when Rust invokes host comparisons."""
 
 import ctypes
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, List, Type, cast
 
 import pytest
 
-from benchset import BENCHMARKS, BenchmarkResult, BenchmarkRunner, SuiteResult, _native
+from benchset import (
+    BENCHMARKS,
+    BENCHMARKS_DOCS,
+    BenchmarkResult,
+    BenchmarkRunner,
+    Progress,
+    SuiteResult,
+    _native,
+)
 
 
 @pytest.mark.parametrize('stage', ['validation', 'execution'])
@@ -36,6 +45,51 @@ def test_public_run_name_operators_receive_the_canonical_catalog_operand(stage: 
     assert result.status == 'cancelled'
     assert len(operands) == 2
     assert operands[0 if stage == 'validation' else 1] is BENCHMARKS[0]
+
+
+@pytest.mark.parametrize('validated_name', BENCHMARKS)
+@pytest.mark.parametrize('executed_name', BENCHMARKS)
+@pytest.mark.parametrize('result_available', [True, False])
+def test_docs_follow_the_actual_cpu_workload_for_legacy_name_objects(
+    validated_name: str, executed_name: str, result_available: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    comparisons: List[object] = []
+
+    class Name(str):
+        __slots__ = ()
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            chosen = executed_name if len(comparisons) > BENCHMARKS.index(validated_name) else validated_name
+            comparisons.append(other)
+            return other is chosen
+
+    name = Name('single_core')
+    runner = BenchmarkRunner()
+    events: List[Progress] = []
+    if not result_available:
+        def unavailable(*_args: object) -> BenchmarkResult:
+            raise RuntimeError('native library did not return a result')
+
+        monkeypatch.setattr(_native.Native, 'result', unavailable)
+    result = runner.run(name, warmup_seconds=0, measurement_seconds=0.1, on_progress=events.append)
+    docs = BENCHMARKS_DOCS[executed_name]
+    assert str.__str__(result.benchmark) == executed_name
+    assert result.docs == docs
+    assert replace(result, reason='diagnostic overlay').docs == docs
+    assert events
+    assert all(str.__str__(event.benchmark) == executed_name and event.docs == docs for event in events)
+    assert all(replace(event, fraction=0).docs == docs for event in events)
+    if not result_available:
+        assert result.status == 'failed'
+        assert result.reason == 'native library did not return a result'
+    comparisons.clear()
+    rejected = runner.run(name, warmup_seconds=0, measurement_seconds=0)
+    assert rejected.status == 'failed'
+    assert rejected.reason == 'measurement_seconds must be finite and positive'
+    assert str.__str__(rejected.benchmark) == validated_name
+    assert rejected.docs == BENCHMARKS_DOCS[validated_name]
+    assert replace(rejected).docs == rejected.docs
 
 
 @pytest.mark.parametrize('count', [1, 2, 3])
@@ -133,6 +187,32 @@ def test_execution_canonical_name_operator_errors_keep_identity(error_type: Type
     assert caught.value is original
     assert len(operands) == 2
     assert operands[1] is BENCHMARKS[0]
+
+
+def test_execution_error_class_hook_cannot_replace_the_failure_reason() -> None:
+    class CallerError(RuntimeError):
+        def __getattribute__(self, name: str) -> object:
+            if name == '__class__':
+                raise LookupError('caller error class must not be inspected')
+            return super().__getattribute__(name)
+
+    comparisons = []
+
+    class Name(str):
+        __slots__ = ()
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            comparisons.append(other)
+            if len(comparisons) == 1:
+                return other is BENCHMARKS[0]
+            raise CallerError('execution comparison failed')
+
+    result = BenchmarkRunner().run(Name('single_core'), warmup_seconds=0, measurement_seconds=.01)
+    assert result.status == 'failed'
+    assert result.reason == 'execution comparison failed'
+    assert result.docs == BENCHMARKS_DOCS['single_core']
+    assert comparisons == [BENCHMARKS[0], BENCHMARKS[0]]
 
 
 @pytest.mark.parametrize('factory', ['validation', 'execution', 'aggregate'])

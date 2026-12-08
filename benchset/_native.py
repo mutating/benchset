@@ -20,7 +20,11 @@ from typing import (
     cast,
 )
 
-from benchset._metadata import BENCHMARK_NAMES, canonical_name
+from benchset._metadata import (
+    BENCHMARK_NAMES,
+    _result_name,
+    canonical_name,
+)
 from benchset._signal_state import (
     _direct_error,
     _get_signal,
@@ -37,8 +41,8 @@ from benchset.models import (
     Sample,
     SuiteResult,
     __version__,
-    _result_name,
     _score_metadata,
+    _with_docs,
 )
 
 ABI_VERSION = 1
@@ -297,6 +301,18 @@ class _SuiteConfigurationError(BaseException):
         self.error = error
 
 
+class _BenchmarkExecutionError(RuntimeError):
+    """Carry the workload selected by the execution comparison."""
+
+    def __init__(self, benchmark: str, error: Exception) -> None:
+        super().__init__()
+        self.benchmark = benchmark
+        self.error = error
+
+    def __str__(self) -> str:
+        return str(self.error)
+
+
 class Native:
     def __init__(self) -> None:
         filename = (
@@ -481,10 +497,10 @@ class Native:
 
     @staticmethod
     def progress(benchmark: str, value: CProgress) -> Progress:
-        return Progress(
+        return _with_docs(Progress(
             benchmark, {1: 'warmup', 2: 'measurement', 3: 'completed', 4: 'cancelled', 5: 'failed'}[value.phase],
             value.workers, value.fraction, value.phase_elapsed_seconds, value.phase_duration_seconds, value.iterations,
-        )
+        ))
 
     def result(self, handle: int, benchmark: str, errors: List[BaseException]) -> BenchmarkResult:
         value = CResultV2()
@@ -507,7 +523,7 @@ class Native:
             except BaseException:  # noqa: BLE001 — User exception formatters can fail too.
                 message = f'progress callback failed: {type(errors[0]).__name__}'
         unit, reference_run = _score_metadata(BENCHMARK_NAMES.get(value.benchmark, benchmark))
-        return BenchmarkResult(
+        snapshot = BenchmarkResult(
             benchmark=benchmark, status=status, reason=message,
             score=value.score if status == 'completed' else None, unit=unit, workers=value.workers,
             warmup_seconds=value.warmup_seconds, measurement_seconds=value.measurement_seconds,
@@ -517,28 +533,33 @@ class Native:
             pi_equivalent=value.pi_equivalent if status == 'completed' and value.has_pi_equivalent else None,
             reference_run=reference_run,
         )
+        return _with_docs(snapshot)
 
     def execute(
         self, handle: int, benchmark: str, warmup_seconds: float, measurement_seconds: float,
         on_progress: Optional[Callable[[Progress], None]],
     ) -> BenchmarkResult:
         benchmark_id = self.benchmark_id(benchmark, execution=True)
-        config = self.config(benchmark_id, warmup_seconds, measurement_seconds)
-        benchmark = _result_name(benchmark, benchmark_id)
+        name = _result_name(benchmark, benchmark_id)
         errors: List[BaseException] = []
 
         def callback(pointer: ctypes.POINTER(CProgress), _user: object) -> None:  # type: ignore[valid-type]
             if on_progress is not None and not errors:
                 try:
-                    on_progress(self.progress(benchmark, pointer.contents))
+                    on_progress(self.progress(name, pointer.contents))
                 except BaseException as error:  # noqa: BLE001 — Never unwind through a C callback.
                     errors.append(error)
                     self.cancel(handle)
 
-        c_callback = Callback(callback)
         try:
+            config = self.config(benchmark_id, warmup_seconds, measurement_seconds)
+            c_callback = Callback(callback)
             self.lib.benchset_run(handle, ctypes.byref(config), c_callback, None)
-            return self.result(handle, benchmark, errors)
+            return self.result(handle, name, errors)
+        except (OSError, RuntimeError, OverflowError) as error:
+            if type(benchmark) is str:
+                raise
+            raise _BenchmarkExecutionError(name, error) from error
         finally:
             # User tracebacks retain the callback frame and its captured data.
             errors.clear()
@@ -583,20 +604,22 @@ class Native:
                     errors.append(error)
                     self.cancel(handle, True)
 
+        def failed(name: str, reason: str) -> BenchmarkResult:
+            return _with_docs(BenchmarkResult(name, reason=reason, warmup_seconds=current_warmup,
+                                              measurement_seconds=current_measurement))
+
         def completed(benchmark: int, child: int, _user: object) -> int:
             nonlocal unavailable
             try:
                 try:
                     reason = self.validation_error(names[benchmark], current_warmup, current_measurement)
                     if reason is not None and not errors:
-                        result = BenchmarkResult(names[benchmark], reason=reason, warmup_seconds=current_warmup,
-                                                 measurement_seconds=current_measurement)
+                        result = failed(names[benchmark], reason)
                     else:
                         result = self.result(child, names[benchmark], errors)
                 except (OSError, RuntimeError, OverflowError) as error:
                     unavailable = True
-                    result = BenchmarkResult(names[benchmark], reason=str(error), warmup_seconds=current_warmup,
-                                             measurement_seconds=current_measurement)
+                    result = failed(names[benchmark], str(error))
                 results.append(result)
                 stop = on_result(result) if on_result is not None else False
                 return int(stop or bool(errors) or unavailable)

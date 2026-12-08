@@ -1,4 +1,6 @@
 /* C++ linkage and consumer types are checked without private Rust declarations. */
+#define EN 1
+#define RU 2
 #include "benchset.h"
 /** Real clients can encounter the public header through several independent includes. */
 #include "benchset.h"
@@ -15,6 +17,8 @@
 #include <utility>
 #include <vector>
 #include "memory_checks.h"
+
+static_assert(EN == 1 && RU == 2, "consumer language macros");
 
 /** Freeze the supported 64-bit wire layout independently of the Rust implementation.
  * Same-type field swaps preserve sizeof but make existing binaries read unrelated
@@ -83,6 +87,16 @@ CHECK_RECORD(BenchsetResultV3, 120);
 CHECK_FIELD(BenchsetResultV3, base, BenchsetResultV2, 0);
 CHECK_FIELD(BenchsetResultV3, reference_machine, const BenchsetReferenceMachine *, 104);
 CHECK_FIELD(BenchsetResultV3, reference_run, const BenchsetReferenceRun *, 112);
+CHECK_RECORD(BenchsetBenchmarkDocs, 16);
+CHECK_FIELD(BenchsetBenchmarkDocs, en, const char *, 0);
+CHECK_FIELD(BenchsetBenchmarkDocs, ru, const char *, 8);
+CHECK_RECORD(BenchsetBenchmarkDocsEntry, 32);
+CHECK_FIELD(BenchsetBenchmarkDocsEntry, benchmark, uint32_t, 0);
+CHECK_FIELD(BenchsetBenchmarkDocsEntry, name, const char *, 8);
+CHECK_FIELD(BenchsetBenchmarkDocsEntry, docs, BenchsetBenchmarkDocs, 16);
+CHECK_RECORD(BenchsetResultV4, 128);
+CHECK_FIELD(BenchsetResultV4, base, BenchsetResultV3, 0);
+CHECK_FIELD(BenchsetResultV4, docs, const BenchsetBenchmarkDocs *, 120);
 CHECK_RECORD(BenchsetSample, 32);
 CHECK_FIELD(BenchsetSample, elapsed_seconds, double, 0);
 CHECK_FIELD(BenchsetSample, duration_seconds, double, 8);
@@ -95,6 +109,10 @@ CHECK_RECORD(BenchsetSuiteResult, 32);
 CHECK_FIELD(BenchsetSuiteResult, results, const BenchsetResultV3 *, 0);
 CHECK_FIELD(BenchsetSuiteResult, result_count, uint64_t, 8);
 CHECK_FIELD(BenchsetSuiteResult, aggregated_scores, BenchsetAggregatedScores, 16);
+CHECK_RECORD(BenchsetSuiteResultV2, 32);
+CHECK_FIELD(BenchsetSuiteResultV2, results, const BenchsetResultV4 *, 0);
+CHECK_FIELD(BenchsetSuiteResultV2, result_count, uint64_t, 8);
+CHECK_FIELD(BenchsetSuiteResultV2, aggregated_scores, BenchsetAggregatedScores, 16);
 CHECK_RECORD(BenchsetSuiteProgress, 48);
 CHECK_FIELD(BenchsetSuiteProgress, benchmark, uint32_t, 0);
 CHECK_FIELD(BenchsetSuiteProgress, progress, BenchsetProgress, 8);
@@ -117,6 +135,9 @@ CHECK_FUNCTION(benchset_cancel, void, BenchsetHandle *);
 CHECK_FUNCTION(benchset_result, int32_t, const BenchsetHandle *, BenchsetResult *);
 CHECK_FUNCTION(benchset_result_v2, int32_t, const BenchsetHandle *, BenchsetResultV2 *, uint32_t);
 CHECK_FUNCTION(benchset_result_v3, int32_t, const BenchsetHandle *, BenchsetResultV3 *, uint32_t);
+CHECK_FUNCTION(benchset_result_v4, int32_t, const BenchsetHandle *, BenchsetResultV4 *, uint32_t);
+CHECK_FUNCTION(benchset_benchmarks_docs, const BenchsetBenchmarkDocsEntry *, uint64_t *);
+CHECK_FUNCTION(benchset_benchmark_docs, const BenchsetBenchmarkDocs *, uint32_t);
 CHECK_FUNCTION(benchset_reference_machine, int32_t, BenchsetReferenceMachine *, uint32_t);
 CHECK_FUNCTION(benchset_reference_run, int32_t, BenchsetReferenceRun *, uint32_t);
 CHECK_FUNCTION(benchset_reference_result, int32_t, uint64_t , BenchsetReferenceBenchmarkResult *, uint32_t);
@@ -128,6 +149,7 @@ CHECK_FUNCTION(benchset_run_all, uint32_t, BenchsetSuiteHandle *, const Benchset
 CHECK_FUNCTION(benchset_suite_cancel, void, BenchsetSuiteHandle *);
 CHECK_FUNCTION(benchset_suite_result, int32_t, const BenchsetSuiteHandle *, BenchsetSuiteResult *, uint32_t);
 CHECK_FUNCTION(benchset_suite_result_at, int32_t, const BenchsetSuiteHandle *, uint64_t , BenchsetResultV3 *, uint32_t);
+CHECK_FUNCTION(benchset_suite_result_v2, int32_t, const BenchsetSuiteHandle *, BenchsetSuiteResultV2 *, uint32_t);
 CHECK_FUNCTION(benchset_suite_sample, int32_t, const BenchsetSuiteHandle *, uint64_t , uint64_t , BenchsetSample *);
 CHECK_FUNCTION(benchset_suite_reason, const char *, const BenchsetSuiteHandle *, uint64_t);
 CHECK_FUNCTION(benchset_suite_free, void, BenchsetSuiteHandle *);

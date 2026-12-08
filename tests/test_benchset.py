@@ -12,6 +12,7 @@ from typing import Dict, List
 import pytest
 
 from benchset import (
+    BENCHMARKS_DOCS,
     PI_REFERENCE_RUN,
     BenchmarkRunner,
     Progress,
@@ -64,11 +65,13 @@ def test_all_benchmarks() -> None:
     names = ('single_core', 'multi_core')
     references = {value.benchmark: value.score for value in PI_REFERENCE_RUN.results}
     for duration in (0.08, 0.3, 0.8):
-        results = run_all(warmup_seconds=0, measurement_seconds=duration).results
+        events: List[Progress] = []
+        results = run_all(warmup_seconds=0, measurement_seconds=duration, on_progress=events.append).results
         assert results
         assert tuple(result.benchmark for result in results) == names[:len(results)]
         for index, result in enumerate(results):
             assert_result_references(result)
+            assert result.docs == BENCHMARKS_DOCS[result.benchmark]
             if index == 0:
                 assert result.variation_percent is None
             else:
@@ -85,6 +88,9 @@ def test_all_benchmarks() -> None:
             assert result.pi_equivalent == result.score / references[result.benchmark]
         else:
             assert len(results) == len(names), results
+            docs = {result.benchmark: result.docs for result in results}
+            assert {event.benchmark for event in events} == docs.keys()
+            assert all(event.docs == docs[event.benchmark] for event in events)
             return
     pytest.fail(f'No complete suite after three measurement windows: {results!r}')
 
@@ -93,8 +99,13 @@ def test_all_benchmarks() -> None:
 def test_cancel_and_reuse(phase: str) -> None:
     runner = BenchmarkRunner()
     events: List[Progress] = []
+    first_snapshot: List[Dict[str, str]] = []
+    expected_docs = dict(BENCHMARKS_DOCS['single_core'])
 
     def progress(value: Progress) -> None:
+        if not events:
+            first_snapshot.append(value.docs.copy())
+            value.docs.clear()
         events.append(value)
         if value.phase == phase:
             runner.cancel()
@@ -109,6 +120,14 @@ def test_cancel_and_reuse(phase: str) -> None:
     assert result.pi_equivalent is None
     assert result.reason == 'cancelled'
     assert events[-1].phase == 'cancelled'
+    assert first_snapshot == [expected_docs]
+    assert events[0].phase == phase
+    assert not events[0].docs
+    assert all(event.docs == expected_docs for event in events[1:])
+    assert result.docs == expected_docs
+    result.docs['RU'] = 'Edited result'
+    assert events[-1].docs == expected_docs
+    assert BENCHMARKS_DOCS['single_core'] == expected_docs
     runner.cancel()  # A finished runner may still be cancelled safely.
     assert_runner_reusable(runner)
 
@@ -125,6 +144,7 @@ def test_callback_exception_does_not_cross_c(warmup: float) -> None:
     assert result.pi_equivalent is None
     assert result.reason is not None
     assert 'intentional callback error' in result.reason
+    assert result.docs == BENCHMARKS_DOCS['single_core']
     assert_runner_reusable(runner)
 
 

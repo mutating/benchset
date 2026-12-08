@@ -13,7 +13,7 @@ from typing import Any, List, Tuple, Type, cast
 
 import pytest
 
-from benchset import _native, run
+from benchset import BENCHMARKS_DOCS, _native, run
 from benchset._native import ABI_VERSION, Native
 from tests.test_resources import (
     CallbackProbe,
@@ -59,7 +59,12 @@ def test_failed_native_loads_do_not_accumulate_function_types(monkeypatch: pytes
         for _attempt in range(20):
             result = run('unknown', warmup_seconds=0, measurement_seconds=.1)
             assert result.status == 'failed'
+            assert result.docs == {}
         assert _function_type_count() - baseline <= 1, 'failed loading retains a cyclic function class per call'
+    known = run('memory_latency', warmup_seconds=0, measurement_seconds=.1)
+    assert known.status == 'failed'
+    assert known.reason == 'missing Rust image'
+    assert known.docs == BENCHMARKS_DOCS['memory_latency']
 
 
 def test_standard_loader_retries_failures_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:

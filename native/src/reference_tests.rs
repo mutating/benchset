@@ -31,6 +31,137 @@ fn assert_live_result(result: &BenchmarkResult, denominator: f64) {
     }
 }
 
+/// Independent anchors for each language and workload. Comparing two views of
+/// the same catalog alone would accept a swapped translation in both views.
+#[test]
+fn benchmark_docs_identify_each_workload_in_both_languages() {
+    let cases: [(&str, Benchmark, &[&str], &[&str]); 4] = [
+        (
+            "single_core",
+            Benchmark::SingleCore,
+            &[
+                "one worker",
+                "iterations per second",
+                "256 rounds",
+                "4 KiB",
+                "1,024",
+                "256 KiB",
+            ],
+            &[
+                "одном рабочем потоке",
+                "итерациях в секунду",
+                "256 раундов",
+                "4 КиБ",
+                "1 024",
+                "256 КиБ",
+            ],
+        ),
+        (
+            "multi_core",
+            Benchmark::MultiCore,
+            &[
+                "total sustained CPU throughput",
+                "available workers",
+                "independently",
+                "256 KiB",
+            ],
+            &[
+                "суммарную производительность CPU",
+                "доступных рабочих потоках",
+                "независимо",
+                "256 КиБ",
+            ],
+        ),
+        (
+            "memory_bandwidth",
+            Benchmark::MemoryBandwidth,
+            &[
+                "sequential memory bandwidth",
+                "two arrays",
+                "into a third",
+                "192 MiB",
+                "GB/s",
+                "caches",
+            ],
+            &[
+                "пропускную способность",
+                "двух массивов",
+                "третий",
+                "192 МиБ",
+                "ГБ/с",
+                "кэшем",
+            ],
+        ),
+        (
+            "memory_latency",
+            Benchmark::MemoryLatency,
+            &[
+                "dependent read",
+                "ns/access",
+                "shuffled chain",
+                "128 MiB",
+                "64 bytes",
+            ],
+            &[
+                "зависимого чтения",
+                "наносекундах на обращение",
+                "перемешанную цепочку",
+                "128 МиБ",
+                "64 байта",
+            ],
+        ),
+    ];
+    let catalog = benchmarks_docs();
+    assert_eq!(catalog.len(), cases.len());
+    for (name, benchmark, en, ru) in cases {
+        let docs = &catalog[name];
+        assert!(std::ptr::eq(benchmark.docs(), docs));
+        assert_eq!(docs.keys().copied().collect::<Vec<_>>(), ["EN", "RU"]);
+        for (language, markers) in [("EN", en), ("RU", ru)] {
+            let text = docs[language];
+            assert!(!text.contains('\0'), "{name}/{language} contains a NUL");
+            for marker in markers {
+                assert!(
+                    text.contains(marker),
+                    "{name}/{language} is missing {marker:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn benchmark_docs_remain_available_for_every_rejected_or_pre_cancelled_workload() {
+    let _serial = tests::TEST_LOCK.lock().unwrap();
+    let options = Options {
+        warmup: Duration::ZERO,
+        measurement: Duration::from_millis(20),
+    };
+    let token = Cancellation::default();
+    token.cancel();
+    for benchmark in catalog() {
+        let cancelled = run(benchmark, options, &token, |_| {
+            panic!("pre-cancelled run started")
+        });
+        assert_eq!(cancelled.status, Status::Cancelled);
+        let rejected = run(
+            benchmark,
+            Options {
+                measurement: Duration::ZERO,
+                ..options
+            },
+            &Cancellation::default(),
+            |_| panic!("invalid measurement started"),
+        );
+        assert_eq!(rejected.status, Status::Failed);
+        assert_eq!(cancelled.benchmark, benchmark);
+        assert_eq!(rejected.benchmark, benchmark);
+        let expected = &benchmarks_docs()[benchmark.name()];
+        assert!(std::ptr::eq(cancelled.docs, expected));
+        assert!(std::ptr::eq(rejected.docs, expected));
+    }
+}
+
 #[test]
 fn public_reference_machine_has_recorded_installed_hardware() {
     let machine: ReferenceMachine = PI_REFERENCE_MACHINE;

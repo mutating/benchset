@@ -46,6 +46,18 @@ def rust_library(tmp_path_factory: pytest.TempPathFactory) -> Tuple[List[str], D
     return compiler, environment, library
 
 
+def _run_consumer(rust_library: Tuple[List[str], Dict[str, str], Path], directory: Path, program: str) -> None:
+    compiler, environment, library = rust_library
+    source = directory / 'consumer.rs'
+    source.write_text(program, encoding='utf-8')
+    executable = directory / ('consumer.exe' if os.name == 'nt' else 'consumer')
+    result = _compile([*compiler, str(source), '--extern', 'benchset=' + str(library),
+                       '-o', str(executable)], environment, directory)
+    assert result.returncode == 0, 'Public Benchmark extension-trait lookup regressed:\n' + result.stdout + result.stderr
+    result = _compile([str(executable)], environment, directory)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize('lookup', [
     pytest.param(('from_id', 'u32', '1', '2'), id='from_id'),
     pytest.param(('from_name', "&'static str", '"single_core"', '"multi_core"'), id='from_name'),
@@ -61,10 +73,8 @@ def test_benchmark_keeps_downstream_extension_trait_lookup(
     Custom argument and Result types expose either newly public inherent helper
     independently, even though the library's own Rust tests still compile.
     """
-    compiler, environment, library = rust_library
     method, input_type, single, multi = lookup
-    source = tmp_path / 'consumer.rs'
-    source.write_text(f'''
+    _run_consumer(rust_library, tmp_path, f'''
 use benchset::Benchmark;
 
 struct HostValue({input_type});
@@ -93,10 +103,32 @@ fn main() {{
     assert_eq!(std::any::type_name::<Benchmark>(), "benchset::Benchmark");
     assert_eq!(std::any::type_name::<benchset::Benchmark>(), "benchset::Benchmark");
 }}
-''', encoding='utf-8')
-    executable = tmp_path / ('consumer.exe' if os.name == 'nt' else 'consumer')
-    result = _compile([*compiler, str(source), '--extern', 'benchset=' + str(library),
-                       '-o', str(executable)], environment, tmp_path)
-    assert result.returncode == 0, 'Public Benchmark extension-trait lookup regressed:\n' + result.stdout + result.stderr
-    result = _compile([str(executable)], environment, tmp_path)
-    assert result.returncode == 0, result.stdout + result.stderr
+''')
+
+
+def test_benchmark_keeps_downstream_documentation_trait(
+    rust_library: Tuple[List[str], Dict[str, str], Path], tmp_path: Path,
+) -> None:
+    _run_consumer(rust_library, tmp_path, '''
+use benchset::{benchmarks_docs, Benchmark};
+
+trait DocumentationRoute {
+    fn docs(self) -> &'static str;
+}
+
+impl DocumentationRoute for Benchmark {
+    fn docs(self) -> &'static str {
+        match self {
+            Self::SingleCore => "host/single",
+            _ => "host/other",
+        }
+    }
+}
+
+fn main() {
+    let workload = Benchmark::SingleCore;
+    let route: &str = workload.docs();
+    assert_eq!(route, "host/single");
+    assert!(benchmarks_docs()[workload.name()]["EN"].contains("one worker"));
+}
+''')

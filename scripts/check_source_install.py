@@ -22,11 +22,12 @@ from typing import get_type_hints
 
 load_native = ctypes.CDLL
 def forbidden(*args, **kwargs):
-    raise AssertionError('reference inspection must not load native code')
+    raise AssertionError('metadata inspection must not load native code')
 ctypes.CDLL = forbidden
 import benchset
 from benchset import (
-    MEMORY_BENCHMARKS, PI_MEMORY_REFERENCE_RUN, PI_REFERENCE_MACHINE, PI_REFERENCE_RUN, BenchmarkResult,
+    BENCHMARKS, BENCHMARKS_DOCS, MEMORY_BENCHMARKS, PI_MEMORY_REFERENCE_RUN, PI_REFERENCE_MACHINE,
+    PI_REFERENCE_RUN, BenchmarkResult, BenchmarkRunner,
     ReferenceMachine, ReferenceRun, run, run_all,
 )
 
@@ -35,10 +36,15 @@ assert Path(benchset.__file__).with_name('py.typed').is_file()
 annotations = get_type_hints(BenchmarkResult)
 assert annotations['reference_machine'] is ReferenceMachine
 assert annotations['reference_run'] is ReferenceRun
+assert set(BENCHMARKS_DOCS) == set(BENCHMARKS + MEMORY_BENCHMARKS)
+assert all(set(docs) == {'EN', 'RU'} for docs in BENCHMARKS_DOCS.values())
+assert 'dependent read' in BENCHMARKS_DOCS['memory_latency']['EN']
+assert 'зависимого чтения' in BENCHMARKS_DOCS['memory_latency']['RU']
 for result in (BenchmarkResult('single_core'),):
     assert result.reference_machine is PI_REFERENCE_MACHINE
     assert result.reference_run is PI_REFERENCE_RUN
     payload = json.loads(json.dumps(asdict(result), allow_nan=False))
+    assert payload['docs'] == BENCHMARKS_DOCS['single_core']
     assert payload['reference_machine'] == asdict(PI_REFERENCE_MACHINE)
     assert payload['reference_run']['started_at_unix_seconds'] == 1792767590.517391
     assert 'started_at' not in payload['reference_run']
@@ -52,7 +58,9 @@ for name, unit in memory_units.items():
     assert result.unit == unit
     assert result.reference_run is PI_MEMORY_REFERENCE_RUN
 ctypes.CDLL = load_native
-assert run('unknown').reason == 'unknown benchmark: unknown'
+unknown = run('unknown')
+assert unknown.reason == 'unknown benchmark: unknown'
+assert unknown.docs == {}
 machine = asdict(PI_REFERENCE_MACHINE)
 assert machine == {
     'name': 'Raspberry Pi 5 Model B Rev 1.0', 'short_name': 'pi',
@@ -88,6 +96,7 @@ for result in results:
     assert result.reference_machine is PI_REFERENCE_MACHINE
     assert result.reference_run is PI_REFERENCE_RUN
     payload = json.loads(json.dumps(asdict(result), allow_nan=False))
+    assert payload['docs'] == BENCHMARKS_DOCS[result.benchmark]
     assert payload['reference_machine'] == machine
     assert payload['reference_run'] == json.loads(json.dumps(asdict(reference)))
 for name, unit in memory_units.items():
@@ -95,8 +104,9 @@ for name, unit in memory_units.items():
     assert result.benchmark == name and result.unit == unit
     assert result.reference_machine is PI_REFERENCE_MACHINE
     assert result.reference_run is PI_MEMORY_REFERENCE_RUN
-    assert json.loads(json.dumps(asdict(result), allow_nan=False))['reference_run'] == json.loads(
-        json.dumps(asdict(PI_MEMORY_REFERENCE_RUN)))
+    payload = json.loads(json.dumps(asdict(result), allow_nan=False))
+    assert payload['reference_run'] == json.loads(json.dumps(asdict(PI_MEMORY_REFERENCE_RUN)))
+    assert payload['docs'] == BENCHMARKS_DOCS[name]
     if result.success:
         assert result.iterations > 0 and result.elapsed_seconds >= 0.25
         assert sum(sample.iterations for sample in result.samples) == result.iterations
@@ -110,18 +120,32 @@ for name, unit in memory_units.items():
             assert result.pi_equivalent == memory_scores[name] / result.score
     else:
         expect_no_work(result)
+runner = BenchmarkRunner()
+events = []
+def cancel_after_progress(event):
+    events.append(event)
+    runner.cancel()
+cancelled = runner.run('multi_core', warmup_seconds=10, measurement_seconds=1, on_progress=cancel_after_progress)
+assert cancelled.status == 'cancelled'
+assert events and events[0].phase in ('warmup', 'measurement')
+assert all(event.benchmark == 'multi_core' and event.docs == BENCHMARKS_DOCS['multi_core'] for event in events)
+assert cancelled.docs == BENCHMARKS_DOCS['multi_core']
 suite = run_all(warmup_seconds=0, measurement_seconds=0.05)
 assert isinstance(suite, benchset.SuiteResult)
 assert isinstance(suite.results, tuple)
 assert tuple(value.benchmark for value in suite.results) == tuple(expected)[:len(suite.results)]
+assert all(value.docs == BENCHMARKS_DOCS[value.benchmark] for value in suite.results)
 if all(value.success for value in suite.results):
     ratios = [value.pi_equivalent for value in suite.results]
     expected_score = 0.0 if 0.0 in ratios else math.exp(sum(math.log(value) for value in ratios) / len(expected))
     assert math.isclose(suite.aggregated_scores.pi_equivalent, expected_score, rel_tol=1e-12, abs_tol=0)
 else:
     assert suite.aggregated_scores.pi_equivalent is None
-print('Installed API: result references, JSON, typing and pi equivalents verified')
+print('Installed API: docs, progress, result references, JSON, typing and pi equivalents verified')
 '''
+
+# POSIX argv may use ASCII even when the child's streams use UTF-8.
+INSTALLED_API_CHECK_ARGUMENT = f'exec({INSTALLED_API_CHECK!a})'
 
 
 def verify_cli(output, errors='', returncode=0, measurement_seconds=0.05, *, benchmark=None):
@@ -213,7 +237,7 @@ def main():
         subprocess.run([str(python), '-m', 'pip', 'install', str(ROOT)],
                        env=environment, cwd=directory, check=True)
         # Run outside the repository so imports come from the installed wheel.
-        subprocess.run([str(python), '-c', INSTALLED_API_CHECK],
+        subprocess.run([str(python), '-c', INSTALLED_API_CHECK_ARGUMENT],
                        env=environment, cwd=directory, check=True)
         for invocation in ([str(command)], [str(python), '-m', 'benchset']):
             result = subprocess.run([

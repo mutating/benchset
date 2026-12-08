@@ -63,6 +63,18 @@ typedef struct {
     const BenchsetReferenceRun *reference_run;
 } BenchsetResultV3;
 typedef struct {
+    const char *en, *ru;
+} BenchsetBenchmarkDocs;
+typedef struct {
+    uint32_t benchmark;
+    const char *name;
+    BenchsetBenchmarkDocs docs;
+} BenchsetBenchmarkDocsEntry;
+typedef struct {
+    BenchsetResultV3 base;
+    const BenchsetBenchmarkDocs *docs;
+} BenchsetResultV4;
+typedef struct {
     double elapsed_seconds, duration_seconds;
     uint64_t iterations;
     double iterations_per_second;
@@ -83,6 +95,11 @@ int32_t benchset_default_config(BenchsetConfig *out);
 uint32_t benchset_benchmark_id(const uint8_t *name, uint64_t size);
 /* Library-lifetime UTF-8 score unit. Unknown IDs return NULL. */
 const char *benchset_benchmark_unit(uint32_t benchmark);
+/* Immutable catalog and UTF-8 strings valid for the loaded library's lifetime.
+ * A non-NULL count must be writable and receives the number of entries. */
+const BenchsetBenchmarkDocsEntry *benchset_benchmarks_docs(uint64_t *count);
+/* Documentation by benchmark ID. Unknown IDs return NULL. */
+const BenchsetBenchmarkDocs *benchset_benchmark_docs(uint32_t benchmark);
 /* Callbacks compare a caller-owned name with borrowed UTF-8 benchmark names.
  * A positive return matches, zero continues, and a negative return stops. */
 typedef int32_t (*BenchsetNameMatcher)(const uint8_t *, uint64_t, void *);
@@ -120,6 +137,9 @@ int32_t benchset_result_v2(const BenchsetHandle *, BenchsetResultV2 *out, uint32
  * the library is unloaded. Treat the structures and their strings as immutable.
  * NULL/wrong exact size/unavailable result returns 0 and leaves out unchanged. */
 int32_t benchset_result_v3(const BenchsetHandle *, BenchsetResultV3 *out, uint32_t out_size);
+/* V4 adds the library-lifetime docs pointer. It is NULL when the library
+ * cannot identify the workload. The getter uses the same exact-size checks. */
+int32_t benchset_result_v4(const BenchsetHandle *, BenchsetResultV4 *out, uint32_t out_size);
 /* Global calibration: no handle or benchmark run required. All strings are
  * borrowed, immutable UTF-8, valid for the lifetime of the loaded library.
  * New getters return 1 on success, 0 for NULL/wrong exact size/unavailable
@@ -182,6 +202,11 @@ typedef struct {
     BenchsetAggregatedScores aggregated_scores;
 } BenchsetSuiteResult;
 typedef struct {
+    const BenchsetResultV4 *results; /* Immutable array, borrowed until suite_free. */
+    uint64_t result_count;
+    BenchsetAggregatedScores aggregated_scores;
+} BenchsetSuiteResultV2;
+typedef struct {
     uint32_t benchmark;
     BenchsetProgress progress;
 } BenchsetSuiteProgress;
@@ -208,6 +233,7 @@ void benchset_suite_cancel(BenchsetSuiteHandle *);
 /* Getters return 1 on success, 0 on NULL/wrong size/unavailable index, leaving
  * output unchanged on failure. All indices are zero-based. */
 int32_t benchset_suite_result(const BenchsetSuiteHandle *, BenchsetSuiteResult *, uint32_t out_size);
+int32_t benchset_suite_result_v2(const BenchsetSuiteHandle *, BenchsetSuiteResultV2 *, uint32_t out_size);
 int32_t benchset_suite_result_at(const BenchsetSuiteHandle *, uint64_t index, BenchsetResultV3 *, uint32_t out_size);
 int32_t benchset_suite_sample(const BenchsetSuiteHandle *, uint64_t result_index, uint64_t sample_index, BenchsetSample *);
 /* Borrowed until suite_free; calibration pointers keep their global lifetime. */

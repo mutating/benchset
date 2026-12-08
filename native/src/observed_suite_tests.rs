@@ -5,6 +5,7 @@ use std::mem::{size_of, MaybeUninit};
 struct Events {
     suite: *mut SuiteHandle,
     results: Vec<(u32, u32, u64)>,
+    documented: Vec<(i32, CResultV4)>,
     caller: std::thread::ThreadId,
     stop: u32,
     cancel_at: usize,
@@ -40,6 +41,15 @@ unsafe extern "C" fn result(benchmark: u32, handle: *const Handle, user: *mut c_
     events
         .results
         .push((benchmark, view.base.status, view.base.iterations));
+    let mut documented = MaybeUninit::<CResultV4>::zeroed();
+    let available = benchset_result_v4(
+        handle,
+        documented.as_mut_ptr(),
+        size_of::<CResultV4>() as u32,
+    );
+    events
+        .documented
+        .push((available, documented.assume_init()));
     if events.cancel_at == events.results.len() {
         benchset_suite_cancel(events.suite);
     }
@@ -72,6 +82,7 @@ fn observation_streams_results_and_controls_later_work_without_rewriting_them() 
             let mut events = Events {
                 suite,
                 results: Vec::new(),
+                documented: Vec::new(),
                 caller: std::thread::current().id(),
                 stop,
                 cancel_at,
@@ -128,6 +139,46 @@ fn observation_streams_results_and_controls_later_work_without_rewriting_them() 
                 summary.aggregated_scores.has_pi_equivalent != 0,
                 stop == 0 && cancel_at != 1
             );
+            let mut documented = MaybeUninit::<CSuiteResult<CResultV4>>::uninit();
+            assert_eq!(
+                benchset_suite_result_v2(
+                    suite,
+                    documented.as_mut_ptr(),
+                    size_of::<CSuiteResult<CResultV4>>() as u32,
+                ),
+                1
+            );
+            let documented = documented.assume_init();
+            assert_eq!(documented.result_count, summary.result_count);
+            assert_eq!(
+                documented.aggregated_scores.has_pi_equivalent,
+                summary.aggregated_scores.has_pi_equivalent
+            );
+            assert_eq!(
+                documented.aggregated_scores.pi_equivalent,
+                summary.aggregated_scores.pi_equivalent
+            );
+            assert!(!documented.results.is_null());
+            let entries = std::slice::from_raw_parts(documented.results, count);
+            assert_eq!(events.documented.len(), count);
+            for (index, (entry, (available, observed))) in
+                entries.iter().zip(&events.documented).enumerate()
+            {
+                let (benchmark, status, iterations) = events.results[index];
+                assert_eq!(*available, 1);
+                for view in [entry, observed] {
+                    let raw = &view.base.base.base;
+                    assert_eq!(
+                        (raw.benchmark, raw.status, raw.iterations),
+                        (benchmark, status, iterations)
+                    );
+                    assert_eq!(
+                        view.docs,
+                        super::super::config::benchset_benchmark_docs(benchmark)
+                    );
+                    assert!(!view.docs.is_null());
+                }
+            }
             assert_eq!(
                 benchset_run_all_observed(
                     suite,
@@ -140,6 +191,13 @@ fn observation_streams_results_and_controls_later_work_without_rewriting_them() 
             );
             assert_eq!(events.results.len(), count);
             benchset_suite_free(suite);
+            // The borrowed child handles and the suite are gone, but the docs
+            // pointers copied from those children still refer to the catalog.
+            for (_, observed) in &events.documented {
+                let benchmark = Benchmark::from_id(observed.base.base.base.benchmark).unwrap();
+                let ru = std::ffi::CStr::from_ptr((*observed.docs).ru);
+                assert_eq!(ru.to_str().unwrap(), benchmark.docs()["RU"]);
+            }
         }
     }
 }
@@ -156,6 +214,7 @@ fn observation_reports_invalid_configuration_and_rejects_null_suite() {
         let mut events = Events {
             suite,
             results: Vec::new(),
+            documented: Vec::new(),
             caller: std::thread::current().id(),
             stop: 0,
             cancel_at: 0,
@@ -173,6 +232,15 @@ fn observation_reports_invalid_configuration_and_rejects_null_suite() {
         assert_eq!(
             events.results,
             [(Benchmark::SingleCore as u32, Status::Failed as u32, 0)]
+        );
+        let [(available, view)] = events.documented.as_slice() else {
+            panic!("expected one failed V4 child");
+        };
+        assert_eq!(*available, 1);
+        assert_eq!(view.base.base.base.status, Status::Failed as u32);
+        assert_eq!(
+            view.docs,
+            super::super::config::benchset_benchmark_docs(Benchmark::SingleCore as u32)
         );
         benchset_suite_free(suite);
     }

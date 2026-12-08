@@ -66,6 +66,7 @@ pub struct CResult {
 
 /// The original 88-byte result prefix stays binary-compatible.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct CResultV2 {
     pub base: CResult,
     pub pi_equivalent: f64,
@@ -73,10 +74,17 @@ pub struct CResultV2 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct CResultV3 {
     pub base: CResultV2,
     pub reference_machine: *const CReferenceMachine,
     pub reference_run: *const CReferenceRun,
+}
+
+#[repr(C)]
+pub struct CResultV4 {
+    pub base: CResultV3,
+    pub docs: *const config::CBenchmarkDocs,
 }
 
 #[repr(C)]
@@ -262,6 +270,7 @@ pub struct CSample {
 struct Stored {
     result: BenchmarkResult,
     reason: CString,
+    workload: Option<Benchmark>,
 }
 
 pub struct Handle {
@@ -389,6 +398,7 @@ unsafe fn execute_ffi(
     };
     execute(
         handle,
+        None,
         &mut || unsafe { read_config(config) },
         &mut |progress| {
             if let Some(callback) = callback {
@@ -402,6 +412,7 @@ unsafe fn execute_ffi(
 
 fn execute(
     handle: &Handle,
+    mut workload: Option<Benchmark>,
     snapshot: &mut dyn FnMut() -> ConfigSnapshot,
     notify: &mut dyn FnMut(Progress),
     runner: &mut RustRunner<'_>,
@@ -413,21 +424,12 @@ fn execute(
     let mut options = Options::default();
     let mut requested = None;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let config = match snapshot() {
-            Ok(config) => config,
-            Err(reason) => return BenchmarkResult::failed(benchmark, options, reason.into()),
-        };
+        let config = snapshot()?;
         requested = Some((config.warmup_seconds, config.measurement_seconds));
-        benchmark = match Benchmark::from_id(config.benchmark) {
-            Some(value) => value,
-            _ => return BenchmarkResult::failed(benchmark, options, "unknown benchmark".into()),
-        };
+        benchmark = Benchmark::from_id(config.benchmark).ok_or("unknown benchmark")?;
+        workload = Some(benchmark);
         if config.reserved != 0 {
-            return BenchmarkResult::failed(
-                benchmark,
-                options,
-                "reserved config field must be zero".into(),
-            );
+            return Err("reserved config field must be zero");
         }
         let durations =
             (self::config::duration_error(config.warmup_seconds, config.measurement_seconds) == 0)
@@ -442,26 +444,24 @@ fn execute(
                 warmup,
                 measurement,
             },
-            _ => {
-                return BenchmarkResult::failed(
-                    benchmark,
-                    options,
-                    "durations must be finite: warmup >= 0, measurement > 0".into(),
-                )
-            }
+            _ => return Err("durations must be finite: warmup >= 0, measurement > 0"),
         };
-        runner(benchmark, options, &handle.cancellation, notify)
+        Ok(runner(benchmark, options, &handle.cancellation, notify))
     }));
-    let mut result = outcome.unwrap_or_else(|_| {
-        BenchmarkResult::failed(benchmark, options, "native benchmark panicked".into())
-    });
+    let mut result = outcome
+        .unwrap_or(Err("native benchmark panicked"))
+        .unwrap_or_else(|reason| BenchmarkResult::failed(benchmark, options, reason.into()));
     if let Some((warmup, measurement)) = requested {
         result.warmup_seconds = warmup;
         result.measurement_seconds = measurement;
     }
     let status = result.status as u32;
     let reason = CString::new(result.reason.replace('\0', " ")).expect("NUL bytes were replaced");
-    *handle.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stored { result, reason });
+    *handle.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stored {
+        result,
+        reason,
+        workload,
+    });
     status
 }
 
@@ -539,17 +539,49 @@ pub unsafe extern "C" fn benchset_result_v3(
     out: *mut CResultV3,
     size: u32,
 ) -> i32 {
-    if handle.is_null() || out.is_null() || size as usize != std::mem::size_of::<CResultV3>() {
+    unsafe { copy_result_view(handle, out, size, |stored| linked_result(&stored.result)) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn benchset_result_v4(
+    handle: *const Handle,
+    out: *mut CResultV4,
+    size: u32,
+) -> i32 {
+    unsafe {
+        copy_result_view(handle, out, size, |stored| {
+            documented_result(linked_result(&stored.result), stored.workload)
+        })
+    }
+}
+
+unsafe fn copy_result_view<T>(
+    handle: *const Handle,
+    out: *mut T,
+    size: u32,
+    view: impl FnOnce(&Stored) -> T,
+) -> i32 {
+    if handle.is_null() || out.is_null() || size as usize != std::mem::size_of::<T>() {
         return 0;
     }
     let handle = unsafe { &*handle };
     let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
     let result = match &*stored {
-        Some(stored) => linked_result(&stored.result),
+        Some(stored) => view(stored),
         None => return 0,
     };
     unsafe { out.write(result) };
     1
+}
+
+fn documented_result(mut base: CResultV3, workload: Option<Benchmark>) -> CResultV4 {
+    let docs = workload.map_or(ptr::null(), |benchmark| {
+        // An unreadable config retains the historical fallback in legacy views.
+        base.base.base.benchmark = benchmark as u32;
+        base.reference_run = &reference_view(benchmark).run;
+        config::benchmark_docs(benchmark as u32)
+    });
+    CResultV4 { base, docs }
 }
 
 fn linked_result(result: &BenchmarkResult) -> CResultV3 {

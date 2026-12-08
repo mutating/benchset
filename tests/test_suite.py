@@ -305,6 +305,7 @@ def test_run_all_returns_suite_and_stops_on_failure(monkeypatch: pytest.MonkeyPa
             variation_percent=12.5 if current_status == 'completed' else None,
             unstable=current_status == 'completed',
         )
+        result.docs.update(EN=f'workload {ordinal}', RU=f'нагрузка {ordinal}')
         produced.append(result)
         return result
 
@@ -315,6 +316,7 @@ def test_run_all_returns_suite_and_stops_on_failure(monkeypatch: pytest.MonkeyPa
     assert calls == list(BENCHMARKS[:2 if status == 'completed' else stop + 1])
     assert tuple(result.benchmark for result in suite.results) == tuple(calls)
     assert suite.results == tuple(produced)
+    assert [result.docs for result in suite.results] == [result.docs for result in produced]
     assert suite.aggregated_scores.pi_equivalent == (1.0 if status == 'completed' else None)
 
 

@@ -192,6 +192,48 @@ fn names_are_length_delimited_and_catalog_driven() {
     }
 }
 
+#[test]
+fn static_docs_export_the_same_strings_and_languages_in_rust_and_c() {
+    let rust_catalog = crate::benchmarks_docs();
+    assert!(ptr::eq(rust_catalog, crate::benchmarks_docs()));
+    unsafe {
+        let mut count = 0;
+        let entries = benchset_benchmarks_docs(&mut count);
+        assert_eq!(count as usize, crate::catalog().count());
+        assert_eq!(count as usize, rust_catalog.len());
+        assert_eq!(entries, benchset_benchmarks_docs(ptr::null_mut()));
+        assert!(!entries.is_null());
+        for (entry, benchmark) in std::slice::from_raw_parts(entries, count as usize)
+            .iter()
+            .zip(crate::catalog())
+        {
+            assert_eq!(
+                benchset_benchmark_docs(benchmark as u32),
+                &entry.docs as *const _
+            );
+            let docs = benchmark.docs();
+            assert!(ptr::eq(docs, &rust_catalog[benchmark.name()]));
+            assert_eq!(docs.keys().copied().collect::<Vec<_>>(), ["EN", "RU"]);
+            // The same constructor must map runtime-selected IDs as it does
+            // when evaluated by the compiler for the exported static array.
+            let runtime_entry = docs_entry(std::hint::black_box(benchmark));
+            for view in [entry, &runtime_entry] {
+                assert_eq!(view.benchmark, benchmark as u32);
+                assert_eq!(
+                    CStr::from_ptr(view.name).to_str().unwrap(),
+                    benchmark.name()
+                );
+                assert_eq!(CStr::from_ptr(view.docs.en).to_str().unwrap(), docs["EN"]);
+                assert_eq!(CStr::from_ptr(view.docs.ru).to_str().unwrap(), docs["RU"]);
+            }
+            assert_ne!(docs["EN"], docs["RU"]);
+            let failed = BenchmarkResult::failed(benchmark, Options::default(), String::new());
+            assert!(ptr::eq(failed.docs, docs));
+        }
+        assert!(benchset_benchmark_docs(u32::MAX).is_null());
+    }
+}
+
 /// Bindings share error precedence and exact diagnostics, including NaN and signed zero.
 #[test]
 fn validation_rules_and_messages_preserve_each_interface() {

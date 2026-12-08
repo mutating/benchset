@@ -29,6 +29,62 @@ pub extern "C" fn benchset_benchmark_unit(benchmark: u32) -> *const c_char {
         .map_or(ptr::null(), |benchmark| benchmark.unit_c().as_ptr().cast())
 }
 
+#[repr(C)]
+pub struct CBenchmarkDocs {
+    pub en: *const c_char,
+    pub ru: *const c_char,
+}
+
+#[repr(C)]
+pub struct CBenchmarkDocsEntry {
+    pub benchmark: u32,
+    pub name: *const c_char,
+    pub docs: CBenchmarkDocs,
+}
+
+// SAFETY: The catalog only contains pointers to immutable static strings.
+unsafe impl Sync for CBenchmarkDocsEntry {}
+
+const fn docs_entry(benchmark: Benchmark) -> CBenchmarkDocsEntry {
+    let [en, ru] = benchmark.docs_c();
+    CBenchmarkDocsEntry {
+        benchmark: benchmark as u32,
+        name: benchmark.name_c().as_ptr().cast(),
+        docs: CBenchmarkDocs {
+            en: en.as_ptr().cast(),
+            ru: ru.as_ptr().cast(),
+        },
+    }
+}
+
+static DOCS_CATALOG: [CBenchmarkDocsEntry;
+    crate::BENCHMARKS.len() + crate::MEMORY_BENCHMARKS.len()] = [
+    docs_entry(crate::BENCHMARKS[0]),
+    docs_entry(crate::BENCHMARKS[1]),
+    docs_entry(crate::MEMORY_BENCHMARKS[0]),
+    docs_entry(crate::MEMORY_BENCHMARKS[1]),
+];
+
+#[no_mangle]
+pub unsafe extern "C" fn benchset_benchmarks_docs(count: *mut u64) -> *const CBenchmarkDocsEntry {
+    if !count.is_null() {
+        unsafe { count.write(DOCS_CATALOG.len() as u64) };
+    }
+    DOCS_CATALOG.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn benchset_benchmark_docs(benchmark: u32) -> *const CBenchmarkDocs {
+    benchmark_docs(benchmark)
+}
+
+pub(super) fn benchmark_docs(benchmark: u32) -> *const CBenchmarkDocs {
+    DOCS_CATALOG
+        .iter()
+        .find(|entry| entry.benchmark == benchmark)
+        .map_or(ptr::null(), |entry| &entry.docs)
+}
+
 pub type NameMatcher = Option<unsafe extern "C" fn(*const u8, u64, *mut c_void) -> i32>;
 
 /// Compare CPU suite names. Execution retains the multi-core fallback.
