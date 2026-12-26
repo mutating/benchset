@@ -27,6 +27,7 @@ _Static_assert(
 typedef struct {
     BenchsetSuiteHandle *handle;
     const BenchsetBenchmarkDocs *docs;
+    unsigned result_calls;
 } LiveSuite;
 
 static void cancel(const BenchsetSuiteProgress *progress, void *user) {
@@ -38,6 +39,18 @@ static void cancel(const BenchsetSuiteProgress *progress, void *user) {
         assert(live->docs && live->docs->en[0] && live->docs->ru[0]);
         benchset_suite_cancel(live->handle);
     }
+}
+
+/* The child is borrowed only for this callback, including after cancellation. */
+static uint32_t observe_cancelled(uint32_t benchmark, const BenchsetHandle *child, void *user) {
+    LiveSuite *live = (LiveSuite *)user;
+    assert(live && live->docs && child && benchmark == BENCHSET_SINGLE_CORE);
+    BenchsetResultV2 result;
+    assert(benchset_result_v2(child, &result, sizeof(result)));
+    assert(result.base.benchmark == benchmark && result.base.status == BENCHSET_CANCELLED);
+    assert(!result.has_pi_equivalent);
+    ++live->result_calls;
+    return 0;
 }
 
 /** Checks suite layout, getters and cancellation; benchmark override must leave const config unchanged. */
@@ -96,7 +109,7 @@ int main(void) {
     benchset_suite_free(handle);
     handle = benchset_suite_create();
     assert(handle);
-    LiveSuite live = {handle, NULL};
+    LiveSuite live = {handle, NULL, 0};
     /* Exercise a first live event in measurement, with no warmup. */
     config.measurement_seconds = 10;
     assert(benchset_run_all(handle, &config, cancel, &live) == BENCHSET_CANCELLED);
@@ -110,6 +123,15 @@ int main(void) {
     assert(retained != NULL && retained == benchset_benchmark_docs(BENCHSET_SINGLE_CORE));
     benchset_suite_free(handle);
     assert(retained == live.docs && retained->en[0] && retained->ru[0]);
+
+    /* Exercise both callbacks through the packaged library's public C entry point. */
+    LiveSuite observed = {benchset_suite_create(), NULL, 0};
+    assert(observed.handle);
+    status = benchset_run_all_observed(observed.handle, &config, cancel, observe_cancelled, &observed);
+    assert(status == BENCHSET_CANCELLED && observed.result_calls == 1);
+    assert(benchset_suite_result(observed.handle, &suite, sizeof(suite)));
+    assert(suite.result_count == 1 && !suite.aggregated_scores.has_pi_equivalent);
+    benchset_suite_free(observed.handle);
     puts("C full suite smoke passed");
     return 0;
 }

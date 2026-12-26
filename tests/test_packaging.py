@@ -21,8 +21,9 @@ def project(tmp_path: Path) -> Path:
     (project / 'pyproject.toml').write_text('[project]\nversion = "1.2.3"\n')
     (project / 'Cargo.toml').write_text('[package]\nname = "benchset"\nversion = "0.0.0"\n')
     (project / 'README.md').write_text('benchset = "0.0.0"\n')
-    shutil.copy2(checkout / 'LICENSE', project / 'LICENSE')
-    shutil.copytree(checkout / 'include', project / 'include')
+    (project / 'include').mkdir()
+    for name in ('LICENSE', 'include/benchset.h', 'include/module.modulemap'):
+        shutil.copy2(checkout / name, project / name)
     (project / 'native').mkdir()
     shutil.copy2(checkout / 'native/reference-calibration.json', project / 'native/reference-calibration.json')
     return project
@@ -97,7 +98,7 @@ def test_package_rebuilds_current_native_snapshot(
     with zipfile.ZipFile(native_zip) as archive:
         assert set(archive.namelist()) == {
             *('lib/' + name for name in products),
-            *('include/' + path.name for path in (project / 'include').iterdir()),
+            'include/benchset.h', 'include/module.modulemap',
             'README.md', 'LICENSE', 'native/reference-calibration.json',
         }
         for name, data in products.items():

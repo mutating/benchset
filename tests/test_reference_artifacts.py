@@ -270,6 +270,12 @@ def test_artifact_build_environment_isolates_outputs_without_changing_parent(
     assert all(os.environ[variable] == value for variable, value in inherited.items())
 
 
+def assert_packaged_headers(directory: Path) -> None:
+    """The public C header and its Clang module must travel together."""
+    for name in ('include/benchset.h', 'include/module.modulemap'):
+        assert (directory / name).read_bytes() == (ROOT / name).read_bytes()
+
+
 def test_unpacked_crate_builds_and_runs_a_public_rust_consumer(
     source_snapshot: Path, rust_tools: Tuple[Dict[str, str], str, str], tmp_path: Path,
 ) -> None:
@@ -290,6 +296,7 @@ def test_unpacked_crate_builds_and_runs_a_public_rust_consumer(
     with tarfile.open(archive) as package:
         package.extractall(unpacked_directory)
     unpacked = next(unpacked_directory.glob('benchset-*'))
+    assert_packaged_headers(unpacked)
     calibration = json.loads((unpacked / 'native/reference-calibration.json').read_text(encoding='utf-8'))
     assert calibration
     execute([cargo, 'test', '--lib', '--locked', '--offline', '--', '--test-threads=1'],
@@ -897,6 +904,7 @@ def test_sdist_builds_an_installable_wheel_with_api_and_both_cli_entrypoints(
     with tarfile.open(archive) as package:
         package.extractall(unpacked)
     source = next(unpacked.iterdir())
+    assert_packaged_headers(source)
     assert (source / 'native/build.rs').is_file()
     assert (source / 'native/src/catalog.rs').is_file()
     assert (source / 'benchset/_metadata.json').is_file()
@@ -976,7 +984,7 @@ def native_bundle(source_snapshot: Path, rust_tools: Tuple[Dict[str, str], str, 
     directory = tmp_path_factory.mktemp('native-bundle')
     with zipfile.ZipFile(archive) as package:
         package.extractall(directory)
-    assert (directory / 'include/benchset.h').read_bytes() == (ROOT / 'include/benchset.h').read_bytes()
+    assert_packaged_headers(directory)
     assert json.loads((directory / 'native/reference-calibration.json').read_text(encoding='utf-8'))
     return directory
 
@@ -997,6 +1005,16 @@ def test_macos_native_zip_has_expected_exports_install_name_and_signature(
     execute(['codesign', '--verify', '--strict', str(library)], tmp_path, dict(os.environ))
 
     architecture = 'arm64' if target.startswith('aarch64-') else 'x86_64'
+    # A plain #include still compiles if the archive loses its Clang module.
+    for suffix in ('c', 'cpp', 'm'):
+        directive = '@import CBenchset;' if suffix == 'm' else '#pragma clang module import CBenchset'
+        (tmp_path / ('consumer.' + suffix)).write_text(
+            directive + '\nint main(void) { return benchset_abi_version() != BENCHSET_ABI_VERSION; }\n',
+            encoding='utf-8',
+        )
+    execute(['clang', '-arch', architecture, '-fmodules', '-fcxx-modules', '-fmodules-cache-path=modules', '-Iinclude',
+             '-fsyntax-only', 'consumer.c', 'consumer.cpp', 'consumer.m'], tmp_path, environment)
+
     library = tmp_path / 'lib/libbenchset.a'
     # Inspect the exported machine-code symbols. Rust's archive also ships
     # auxiliary bitcode that an older Apple LLVM reader cannot parse.
@@ -1008,7 +1026,7 @@ def test_macos_native_zip_has_expected_exports_install_name_and_signature(
                  'benchset_reference_run_for', 'benchset_reference_result_for',
                  'benchset_benchmark_unit', 'benchset_benchmark_match_catalog',
                  'benchset_benchmarks_docs', 'benchset_benchmark_docs',
-                 'benchset_result_v4', 'benchset_suite_result_v2'):
+                 'benchset_result_v4', 'benchset_suite_result_v2', 'benchset_run_all_observed'):
         assert '_' + name in exported, (architecture, name)
 
 

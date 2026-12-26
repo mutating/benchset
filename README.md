@@ -600,6 +600,11 @@ Artifacts include `.a`/`.lib` for static linking and `.dylib`/`.so`/`.dll` for
 dynamic loading. `include/benchset.h` documents structures, status codes and
 lifetime rules. `examples/native/c.c` demonstrates configuration and progress.
 
+Clang clients can also import the C API as `CBenchset`. Add the archive's
+`include/` directory to the header search path and keep `module.modulemap`
+alongside `benchset.h`. Enable modules with `-fmodules` and add
+`-fcxx-modules` for C++.
+
 ```c
 /* Inside main(); callback/context are supplied by the host application. */
 if (benchset_abi_version() != BENCHSET_ABI_VERSION) return 1;
@@ -652,7 +657,8 @@ for cancellation and cleanup. The same single-use and lifetime rules apply.
 each result before the next benchmark starts. Its child handle is borrowed only
 during that callback; copy diagnostics through the single-benchmark getters.
 Returning any nonzero value stops further benchmarks. The Python binding
-uses this entry point. Rust controls suite ordering and stopping.
+uses `benchset_run_all_configured`, which also accepts a configuration
+callback before each benchmark. Rust controls suite ordering and stopping.
 
 For example, using the initialized `config` above and no progress callback:
 
