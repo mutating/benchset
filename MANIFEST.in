@@ -3,12 +3,9 @@ include Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md
 recursive-include native *.rs
 include native/reference-calibration.json
 include benchset/_metadata.json
-recursive-include include *.h *.modulemap
+recursive-include include *.h
 recursive-include scripts *.py
-recursive-include examples *.c *.rs *.swift
-include Package.swift
-recursive-include Sources *.swift
-recursive-include tests *.py *.swift
+recursive-include examples *.c *.rs
+recursive-include tests *.py
 prune target
-prune Artifacts
 prune benchset/_native

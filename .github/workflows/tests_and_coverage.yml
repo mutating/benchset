@@ -58,7 +58,7 @@ jobs:
         if (!(Test-Path $msvcLink)) { throw "MSVC linker not found: $msvcLink" }
         "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-    - name: Install both architectures for universal Apple package tests
+    - name: Install both Rust targets for macOS native archive tests
       if: runner.os == 'macOS'
       run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
@@ -142,42 +142,6 @@ jobs:
           path: |
             target/coverage/rust/*.json
             target/coverage/rust/*.txt
-          if-no-files-found: warn
-
-  swift_coverage:
-    name: Swift coverage (macos-15)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: dtolnay/rust-toolchain@1.94.1
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - name: Build universal native library
-        run: python scripts/package_native.py --target aarch64-apple-darwin --apple
-      - name: Check the library deployment target
-        run: swift build
-      - name: Enforce 100% Swift source coverage
-        run: python scripts/check_native_coverage.py swift
-      - name: Check concurrent suite ownership with Thread Sanitizer
-        run: >-
-          swift test --scratch-path target/swift-thread-sanitizer --sanitize thread
-          --disable-xctest --enable-swift-testing
-          -Xswiftc -target -Xswiftc "$(uname -m)-apple-macosx13.0"
-          --filter concurrentSuitesKeepSingleOwnerDuringCancellation
-      - name: Run a public consumer of the unpacked offline Swift package
-        run: |
-          python -m pip install pytest==8.3.5
-          python -m pytest -q tests/test_reference_artifacts.py -k swift
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: swift-coverage-macos-15
-          path: |
-            target/coverage/swift/*.json
-            target/coverage/swift/*.txt
           if-no-files-found: warn
 
   source_install:

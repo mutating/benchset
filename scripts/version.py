@@ -51,7 +51,7 @@ def sync_version(root: Path, new_version: Optional[str] = None, *, check: bool =
     patterns = {
         'Cargo.toml': (_table_pattern('package'),),
         'Cargo.lock': (r'(?m)(^\[\[package\]\][^\n]*\nname = "benchset"\nversion = ")[^"]*(")',),
-        'README.md': (r'(?m)(^benchset = ")[^"]*(")', r'(\.exact\(")[^"]*("\))'),
+        'README.md': (r'(?m)(^benchset = ")[^"]*(")',),
     }
     if new_version is not None:
         patterns['pyproject.toml'] = (_table_pattern('project'),)

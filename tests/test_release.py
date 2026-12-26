@@ -5,7 +5,6 @@ import io
 import json
 import re
 import shlex
-import shutil
 import subprocess
 from dataclasses import replace
 from email.message import Message
@@ -275,8 +274,6 @@ def source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (root / 'Cargo.toml').write_text('[package]\nname = "benchset"\nversion = "0.0.1"\n')
     (root / 'pyproject.toml').write_text('[project]\nversion = "0.0.1"\n')
     (root / '.gitignore').write_text('target/\n')
-    manifest = Path(__file__).resolve().parents[1] / 'Package.swift'
-    (root / 'Package.swift').write_text(manifest.read_text())
     release.git(root, 'init', '--initial-branch=main')
     release.git(root, 'config', 'user.name', 'Test')
     release.git(root, 'config', 'user.email', 'test@example.com')
@@ -292,8 +289,6 @@ def artifacts(root: Path) -> Path:
     for target in ('aarch64-apple-darwin', 'x86_64-apple-darwin',
                    'aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu', 'x86_64-pc-windows-msvc'):
         (directory / ('benchset-' + target + '.zip')).write_bytes(target.encode())
-    for name in ('Benchset-Swift.zip', 'Benchset.xcframework.zip'):
-        (directory / name).write_bytes(name.encode())
     for platform in ('macosx_11_0_arm64', 'macosx_10_12_x86_64',
                      'manylinux2014_x86_64', 'manylinux2014_aarch64', 'win_amd64'):
         (directory / ('benchset-0.0.1-py3-none-' + platform + '.whl')).write_bytes(platform.encode())
@@ -318,32 +313,15 @@ def assembled(root: Path) -> Path:
 
 
 def test_release_snapshot_preserves_main_and_can_be_checked_out(source: Path) -> None:
-    """Freeze an unchanged source parent and a usable remote Swift manifest.
-
-    When Swift is installed, its real manifest parser checks syntax and target
-    metadata without resolving or downloading the remote XCFramework.
-    """
+    """An already synchronized release still needs its own commit for resuming."""
     source_sha = release.git(source, 'rev-parse', 'HEAD')
     snapshot = prepared(source)
     metadata = release.read_metadata(snapshot)
     assert release.git(source, 'rev-parse', 'main') == source_sha
     assert metadata['source_sha'] == source_sha
-    assert release.git(source, 'diff', '--name-only', source_sha, metadata['release_sha']) == 'Package.swift'
-    manifest = (source / 'Package.swift').read_text()
-    assert '/mutating/benchset/releases/download/v0.0.1/Benchset.xcframework.zip' in manifest
-    assert release.digest(snapshot / 'Benchset.xcframework.zip') in manifest
-    assert 'path: "Artifacts/' not in manifest
-    swift = shutil.which('swift')
-    if swift:
-        # Cold Swift module caches can take over a minute on shared runners.
-        parsed = subprocess.run([swift, 'package', '--package-path', str(source), 'dump-package'],
-                                capture_output=True, text=True, check=False, timeout=180)
-        assert parsed.returncode == 0, parsed.stderr
-        targets = {target['name']: target for target in json.loads(parsed.stdout)['targets']}
-        assert targets['CBenchset']['url'] == (
-            'https://github.com/mutating/benchset/releases/download/v0.0.1/Benchset.xcframework.zip'
-        )
-        assert targets['CBenchset']['checksum'] == release.digest(snapshot / 'Benchset.xcframework.zip')
+    assert metadata['release_sha'] != source_sha
+    assert release.git(source, 'rev-parse', metadata['release_sha'] + '^') == source_sha
+    assert not release.git(source, 'diff', '--name-only', source_sha, metadata['release_sha'])
     release.git(source, 'checkout', '--detach', source_sha)
     release.checkout(source, snapshot, VERSION, REPOSITORY, source_sha)
     assert release.git(source, 'rev-parse', 'HEAD') == metadata['release_sha']
@@ -387,7 +365,7 @@ def test_planning_does_not_require_a_manually_synchronized_lockfile(source: Path
 @pytest.fixture
 def prepared_bump(source: Path) -> Path:
     (source / 'Cargo.lock').write_text('version = 3\n[[package]]\nname = "benchset"\nversion = "0.0.1"\n')
-    (source / 'README.md').write_text('benchset = "0.0.1"\n.package(url: "example", .exact("0.0.1"))\n')
+    (source / 'README.md').write_text('benchset = "0.0.1"\n')
     release.git(source, 'add', 'Cargo.lock', 'README.md')
     release.git(source, 'commit', '-m', 'Add generated metadata')
     (source / 'pyproject.toml').write_text('[project]\nversion = "0.0.2"\n')
@@ -407,7 +385,7 @@ def test_release_snapshot_generates_versions_from_a_pyproject_only_commit(source
     assert metadata['version'] == '0.0.2'
     assert release.git(source, 'rev-parse', 'main') == source_sha
     assert set(release.git(source, 'diff', '--name-only', source_sha, metadata['release_sha']).splitlines()) == {
-        'Cargo.toml', 'Cargo.lock', 'README.md', 'Package.swift',
+        'Cargo.toml', 'Cargo.lock', 'README.md',
     }
     assert 'version = "0.0.1"' in release.git(source, 'show', source_sha + ':Cargo.toml')
     release.git(source, 'checkout', '--detach', source_sha)
@@ -483,7 +461,7 @@ def test_tampering_and_wrong_release_are_rejected(source: Path) -> None:
 
     Hashes and release identifiers require equality, never lexical ordering.
     Check each diagnostic separately so a later manifest error cannot conceal
-    an omitted early identity, bundle, or XCFramework integrity check.
+    an omitted identity, source bundle, or native archive integrity check.
     """
     directory = assembled(source)
     metadata = release.read_metadata(directory)
@@ -497,19 +475,18 @@ def test_tampering_and_wrong_release_are_rejected(source: Path) -> None:
     for key, bad_values, diagnostic in [
         ('tag', ['u0.0.1', 'w0.0.1'], 'do not match'),
         ('source_bundle_sha256', ['0' * 64, 'f' * 64], 'source bundle checksum mismatch'),
-        ('xcframework_sha256', ['0' * 64, 'f' * 64], 'XCFramework checksum mismatch'),
     ]:
         for value in bad_values:
             release.save(directory / release.MANIFEST, {**metadata, key: value})
             with pytest.raises(ValueError, match=diagnostic):
                 release.verify(directory, VERSION, REPOSITORY, metadata['source_sha'])
     for checksum in ('0' * 64, 'f' * 64):
-        changed = {**metadata, 'files': {**metadata['files'], 'Benchset.xcframework.zip': checksum}}
+        changed = {**metadata, 'files': {**metadata['files'], 'benchset-aarch64-apple-darwin.zip': checksum}}
         release.save(directory / release.MANIFEST, changed)
         with pytest.raises(ValueError, match='artifact checksum mismatch'):
             release.verify(directory, VERSION, REPOSITORY, metadata['source_sha'])
     release.save(directory / release.MANIFEST, metadata)
-    (directory / 'Benchset.xcframework.zip').write_bytes(b'changed after freezing')
+    (directory / 'benchset-aarch64-apple-darwin.zip').write_bytes(b'changed after freezing')
     with pytest.raises(ValueError, match='checksum mismatch'):
         release.verify(directory, VERSION, REPOSITORY, metadata['source_sha'])
     with pytest.raises(ValueError, match='checksum mismatch'):
@@ -697,24 +674,27 @@ def test_stage_pushes_only_the_prepared_tag_and_preserves_assets_on_resume(
     with pytest.raises(ValueError, match='replace an existing release tag'):
         release.stage(source, directory)
     assert not calls
-    (directory / 'Benchset.xcframework.zip').write_bytes(b'corrupt frozen artifact')
+    (directory / 'benchset-aarch64-apple-darwin.zip').write_bytes(b'corrupt frozen artifact')
     with pytest.raises(ValueError, match='checksum mismatch'):
         release.stage(source, directory)
     assert not calls
 
 
-@pytest.mark.parametrize('count', [0, 2])
-def test_manifest_requires_exactly_one_binary_target(count: int) -> None:
-    """Require one unambiguous binary target before rewriting a release manifest."""
-    manifest = 'import PackageDescription\n' + '.binaryTarget(name: "CBenchset", path: "Artifacts/A.xcframework")\n' * count
-    with pytest.raises(ValueError, match='exactly one'):
-        release.swift_manifest(manifest, REPOSITORY, VERSION, '0' * 64)
+@pytest.mark.parametrize('extra', [False, True])
+def test_release_requires_exactly_the_native_archive_matrix(source: Path, extra: bool) -> None:
+    incoming = artifacts(source)
+    if extra:
+        (incoming / 'unexpected.zip').write_bytes(b'obsolete package')
+    else:
+        (incoming / 'benchset-x86_64-apple-darwin.zip').unlink()
+    with pytest.raises(ValueError, match='five native archives'):
+        release.prepare(source, incoming, source / 'target/prepared', REPOSITORY, '123')
 
 
 def test_assembled_manifest_contains_all_public_files(source: Path) -> None:
     directory = assembled(source)
     metadata: Dict[str, Any] = json.loads((directory / release.MANIFEST).read_text())
-    assert len(metadata['files']) == 14
+    assert len(metadata['files']) == 12
     assert 'source.bundle' not in metadata['files']
     assert 'benchset-0.0.1.crate' in metadata['files']
     assert 'benchset-0.0.1.tar.gz' in metadata['files']

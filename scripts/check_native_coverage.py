@@ -1,15 +1,12 @@
 """Run native-language tests and enforce complete production-source coverage.
 
 Rust requires the llvm-tools-preview component of its exact compiler toolchain.
-Swift tests require Swift 6 / Swift Testing; the shipped wrapper still builds
-with the Package.swift deployment target. Reports contain no test-source files.
+Reports contain no test-source files.
 """
 
 import argparse
 import json
 import os
-import platform
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -91,42 +88,15 @@ def rust(destination, tools_path):
     export(llvm, executable, profile, files, destination)
 
 
-def swift(destination):
-    if platform.system() != 'Darwin':
-        raise RuntimeError('the Swift wrapper currently targets macOS')
-    scratch = destination / 'build'
-    for old_profiles in scratch.glob('**/codecov'):
-        shutil.rmtree(old_profiles)
-    architecture = 'arm64' if platform.machine() == 'arm64' else 'x86_64'
-    # Swift Testing needs a modern OS target for its test executable; this does
-    # not modify the library's macOS 10.12 deployment target in Package.swift.
-    arguments = ['--scratch-path', str(scratch), '--disable-xctest', '--enable-swift-testing',
-                 '--enable-code-coverage', '-Xswiftc', '-target', '-Xswiftc', architecture + '-apple-macosx13.0']
-    developer = Path(output(['xcode-select', '-p']))
-    frameworks = developer / 'Library/Developer/Frameworks'
-    if (frameworks / 'Testing.framework').is_dir():
-        arguments += ['-Xswiftc', '-F', '-Xswiftc', str(frameworks),
-                      '-Xlinker', '-F', '-Xlinker', str(frameworks)]
-    subprocess.run(['swift', 'test', *arguments], cwd=ROOT, check=True)
-    report = Path(output(['swift', 'test', '--scratch-path', str(scratch), '--show-codecov-path']))
-    executable = report.parent.parent / 'BenchsetPackageTests.xctest/Contents/MacOS/BenchsetPackageTests'
-    llvm = Path(output(['xcrun', '--find', 'llvm-cov'])).parent
-    export(llvm, executable, report.parent / 'default.profdata',
-           sorted((ROOT / 'Sources').rglob('*.swift')), destination)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('language', choices=['rust', 'swift'])
+    parser.add_argument('language', choices=['rust'])
     parser.add_argument('--llvm-tools', type=Path, help='Rust LLVM tools directory (must match rustc LLVM version)')
     args = parser.parse_args()
     sync_version(ROOT)
     destination = ROOT / 'target/coverage' / args.language
     destination.mkdir(parents=True, exist_ok=True)
-    if args.language == 'rust':
-        rust(destination, args.llvm_tools)
-    else:
-        swift(destination)
+    rust(destination, args.llvm_tools)
 
 
 if __name__ == '__main__':
