@@ -122,8 +122,10 @@ CHECK_FIELD(BenchsetSuiteProgress, progress, BenchsetProgress, 8);
 /** Public function and callback signatures must remain compatible with existing callers. */
 using ExpectedProgressCallback = void (*)(const BenchsetProgress *, void *);
 using ExpectedSuiteCallback = void (*)(const BenchsetSuiteProgress *, void *);
+using ExpectedResultCallback = uint32_t (*)(uint32_t, const BenchsetHandle *, void *);
 static_assert(std::is_same<BenchsetProgressCallback, ExpectedProgressCallback>::value, "progress callback ABI");
 static_assert(std::is_same<BenchsetSuiteProgressCallback, ExpectedSuiteCallback>::value, "suite callback ABI");
+static_assert(std::is_same<BenchsetResultCallback, ExpectedResultCallback>::value, "result callback ABI");
 #define CHECK_FUNCTION(name, result, ...) \
     static_assert(std::is_same<decltype(&name), result (*)(__VA_ARGS__)>::value, #name " signature")
 CHECK_FUNCTION(benchset_abi_version, uint32_t, void);
@@ -136,16 +138,21 @@ CHECK_FUNCTION(benchset_result, int32_t, const BenchsetHandle *, BenchsetResult 
 CHECK_FUNCTION(benchset_result_v2, int32_t, const BenchsetHandle *, BenchsetResultV2 *, uint32_t);
 CHECK_FUNCTION(benchset_result_v3, int32_t, const BenchsetHandle *, BenchsetResultV3 *, uint32_t);
 CHECK_FUNCTION(benchset_result_v4, int32_t, const BenchsetHandle *, BenchsetResultV4 *, uint32_t);
+CHECK_FUNCTION(benchset_benchmark_unit, const char *, uint32_t);
 CHECK_FUNCTION(benchset_benchmarks_docs, const BenchsetBenchmarkDocsEntry *, uint64_t *);
 CHECK_FUNCTION(benchset_benchmark_docs, const BenchsetBenchmarkDocs *, uint32_t);
 CHECK_FUNCTION(benchset_reference_machine, int32_t, BenchsetReferenceMachine *, uint32_t);
 CHECK_FUNCTION(benchset_reference_run, int32_t, BenchsetReferenceRun *, uint32_t);
 CHECK_FUNCTION(benchset_reference_result, int32_t, uint64_t , BenchsetReferenceBenchmarkResult *, uint32_t);
+CHECK_FUNCTION(benchset_reference_run_for, int32_t, uint32_t, BenchsetReferenceRun *, uint32_t);
+CHECK_FUNCTION(benchset_reference_result_for, int32_t, uint32_t, uint64_t, BenchsetReferenceBenchmarkResult *, uint32_t);
 CHECK_FUNCTION(benchset_sample, int32_t, const BenchsetHandle *, uint64_t , BenchsetSample *);
 CHECK_FUNCTION(benchset_reason, const char *, const BenchsetHandle *);
 CHECK_FUNCTION(benchset_free, void, BenchsetHandle *);
 CHECK_FUNCTION(benchset_suite_create, BenchsetSuiteHandle *, void);
 CHECK_FUNCTION(benchset_run_all, uint32_t, BenchsetSuiteHandle *, const BenchsetConfig *, ExpectedSuiteCallback, void *);
+CHECK_FUNCTION(benchset_run_all_observed, uint32_t, BenchsetSuiteHandle *, const BenchsetConfig *,
+               ExpectedSuiteCallback, ExpectedResultCallback, void *);
 CHECK_FUNCTION(benchset_suite_cancel, void, BenchsetSuiteHandle *);
 CHECK_FUNCTION(benchset_suite_result, int32_t, const BenchsetSuiteHandle *, BenchsetSuiteResult *, uint32_t);
 CHECK_FUNCTION(benchset_suite_result_at, int32_t, const BenchsetSuiteHandle *, uint64_t , BenchsetResultV3 *, uint32_t);

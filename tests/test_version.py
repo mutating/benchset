@@ -32,8 +32,7 @@ def project(tmp_path: Path) -> Path:
         '[[package]]\nname = "benchset"\nversion = "0.0.0"\n', encoding='utf-8',
     )
     (tmp_path / 'README.md').write_text(
-        '# \u03c0 benchmark\nbenchset = "0.0.0"\n'
-        '.package(url: "https://github.com/mutating/benchset.git", .exact("0.0.0"))\n', encoding='utf-8',
+        '# \u03c0 benchmark\nbenchset = "0.0.0"\n', encoding='utf-8',
     )
     return tmp_path
 

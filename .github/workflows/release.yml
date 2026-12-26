@@ -77,7 +77,7 @@ jobs:
           $msvcLink = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
           if (!(Test-Path $msvcLink)) { throw "MSVC linker not found: $msvcLink" }
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Install both architectures for universal Apple package tests
+      - name: Install both Rust targets for macOS native archive tests
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: python -m pip install pytest==8.3.5 mypy==1.14.1 filelock==3.16.1 build==1.2.2.post1 wheel 'setuptools>=68' 'skelet>=0.0.21'
@@ -177,15 +177,6 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/project" -w /project quay.io/pypa/${{ matrix.image }} \
             bash -c 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.94.1 && source /root/.cargo/env && /opt/python/cp311-cp311/bin/python scripts/package_native.py --target ${{ matrix.target }}'
-      - name: Build and test the universal Apple package
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: |
-          rustup target add x86_64-apple-darwin
-          python scripts/package_native.py --target aarch64-apple-darwin --apple
-          swift build
-          python scripts/check_native_coverage.py swift
-          python -m pip install pytest==8.3.5
-          python -m pytest -q tests/test_reference_artifacts.py -k swift
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.target }}
@@ -215,7 +206,7 @@ jobs:
         with:
           pattern: native-*
           path: target/build-artifacts/native
-      - name: Freeze generated versions and Swift manifest in the detached release commit
+      - name: Freeze generated versions in the detached release commit
         id: prepare
         run: python scripts/release.py prepare --artifacts target/build-artifacts --output target/prepared
       - uses: actions/upload-artifact@v4

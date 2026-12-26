@@ -1,13 +1,13 @@
 ![logo](https://raw.githubusercontent.com/mutating/benchset/develop/docs/assets/logo_1.svg)
 
 Sustained CPU and memory benchmarks with an embeddable Rust core, a public C
-ABI, a Python library, a CLI, and a macOS Swift package.
+ABI, a Python library and a CLI.
 
 Rust is the single source of benchmark behavior: workloads, timing, validation,
 suite order and early stopping, scores and aggregation all live in the native
-core. Python and Swift are thin bindings to its C ABI. They handle language
-types, callbacks, signals and native-handle lifetimes without reimplementing
-benchmark rules. The C ABI supports both static and dynamic linking.
+core. The Python library calls Rust through the C ABI and handles type
+conversion, callbacks, signals and native-handle lifetimes. The C ABI
+supports both static and dynamic linking.
 
 Rust defines benchmark names, English and Russian workload documentation, default durations and
 calibration. Native builds export those definitions to the Python package's
@@ -32,7 +32,7 @@ either one by name. [Memory benchmarks](#memory-benchmarks) describes their
 working sets and Pi equivalents.
 
 This README describes the current source tree. For changes not yet published,
-use `pip install .` or the local Rust/Swift dependencies described below.
+use `pip install .` or the local Rust dependency described below.
 
 ## Install and run
 
@@ -112,7 +112,6 @@ Run the complete CPU suite to obtain its overall score:
 | CLI | `benchset` or `benchset --bench all` | Final `Full Pi equivalent` line |
 | Python | `suite = run_all(...)` (module-level function) | `suite.aggregated_scores.pi_equivalent` |
 | Rust | `let suite = benchset::run_all(options, &cancellation, callback);` | `suite.aggregated_scores.pi_equivalent` |
-| Swift | `let suite = try runner.runAll(...)` | `suite.aggregatedScores.piEquivalent` |
 | C / C++ | `benchset_run_all(...)`, then `benchset_suite_result(...)` | `suite.aggregated_scores.pi_equivalent` when `has_pi_equivalent != 0` |
 
 For each benchmark, let `r = score / that_benchmark_reference_score`.
@@ -137,21 +136,21 @@ A full score requires exactly `single_core` then `multi_core`, both with
 `completed` status and a present, finite, nonnegative Pi equivalent. Completed
 unstable results participate. After validating the complete set, any zero ratio
 makes the full score `0.0`. Zero is a valid score: check `is not None` in Python,
-`Some` in Rust, `if let` in Swift, or the presence flag in C.
+`Some` in Rust, or the presence flag in C.
 Native numeric validation rejects NaN and infinities without adding floating-point
 exception flags; flags already set by the caller are preserved. Native validation
 classifies the stored numeric value even when the FPU flushes subnormal numbers
 to zero; this also applies to duration validation in every language.
 
 An incomplete, failed or cancelled suite has no aggregate: `None` in
-Python/Rust, `nil` in Swift, or a zero presence flag in C. When a benchmark
+Python/Rust or a zero presence flag in C. When a benchmark
 fails or is cancelled, a returned suite retains the completed prefix and the
 first unsuccessful result. Results assembled by callers must also have the
-complete order, without duplicates or
-extra entries. Use `SuiteResult.from_results(tuple_of_results)` in Python,
-`SuiteResult::new(results)` in Rust, or `SuiteResult(results: results)` in Swift
-to calculate the aggregate from their stored individual Pi equivalents.
-The Python and Swift factories call the same Rust calculator through the C ABI.
+complete order, without duplicates or extra entries. Use
+`SuiteResult.from_results(tuple_of_results)` in Python or
+`SuiteResult::new(results)` in Rust to calculate the aggregate from the
+stored individual Pi equivalents.
+The Python factory calls the Rust calculator through the C ABI.
 Python's direct `SuiteResult(results, aggregated_scores)` constructor stores
 the supplied fields; it does not calculate an aggregate.
 
@@ -352,8 +351,8 @@ the same timing, sampling and cancellation API as the CPU benchmarks.
 
 Select them with Python `run('memory_bandwidth', ...)` or
 `run('memory_latency', ...)`, Rust `Benchmark::MemoryBandwidth` or
-`Benchmark::MemoryLatency`, Swift `.memoryBandwidth` or `.memoryLatency`,
-and C `BENCHSET_MEMORY_BANDWIDTH` or `BENCHSET_MEMORY_LATENCY`. Python and
+`Benchmark::MemoryLatency`, and C `BENCHSET_MEMORY_BANDWIDTH` or
+`BENCHSET_MEMORY_LATENCY`. Python and
 Rust expose the pair as `MEMORY_BENCHMARKS`. The CPU suite and its
 `Full Pi equivalent` use `BENCHMARKS` in order.
 
@@ -364,7 +363,7 @@ divides the Pi's ns/access by the measured ns/access. A Pi equivalent above
 ## Timing and result interpretation
 
 The default is 120 seconds of continuous warmup followed by 60 seconds of
-measurement. Both durations are configurable in Rust, C, Swift, Python and CLI.
+measurement. Both durations are configurable in Rust, C, Python and the CLI.
 This is a starting point for sustained measurements; it cannot guarantee
 thermal equilibrium on every device. Stable turbo operation is part of the
 measured performance. The library does not change power settings, priorities,
@@ -420,9 +419,9 @@ the multi-core reference; it does not normalize either score by worker count.
 
 ## The Pi reference
 
-The immutable global machine record is `PI_REFERENCE_MACHINE` in Rust/Python
-and `piReferenceMachine` in Swift. It describes **Raspberry Pi 5 Model B Rev
-1.0**, abbreviated **`pi`**, with **Ubuntu Server 26.04 LTS**, **aarch64**, four
+The immutable global machine record is `PI_REFERENCE_MACHINE` in Rust and
+Python. It describes **Raspberry Pi 5 Model B Rev 1.0**, abbreviated **`pi`**,
+with **Ubuntu Server 26.04 LTS**, **aarch64**, four
 CPU cores and **8 GiB (8,589,934,592 bytes) of installed RAM**. Installed
 capacity differs from the OS's usable `MemTotal` (8,317,272,064 bytes during
 calibration). The metadata describes the reference machine, independently of
@@ -434,13 +433,11 @@ The public names are:
 |---|---|---|---|
 | Python | `result.pi_equivalent: Optional[float]` | `result.reference_machine: ReferenceMachine` | `result.reference_run: ReferenceRun` |
 | Rust | `result.pi_equivalent: Option<f64>` | `result.reference_machine: &'static ReferenceMachine` | `result.reference_run: &'static ReferenceRun` |
-| Swift | `result.piEquivalent: Double?` | `result.referenceMachine: ReferenceMachine` | `result.referenceRun: ReferenceRun` |
 | C / C++ V3 | `result.base.pi_equivalent`, when `result.base.has_pi_equivalent != 0` | `result.reference_machine` | `result.reference_run` + `benchset_reference_result_for` |
 
 Every returned result carries the reference machine and the calibration series
 for its workload, including unsuccessful results. CPU results use
-`PI_REFERENCE_RUN` / Swift `piReferenceRun`, and memory results use
-`PI_MEMORY_REFERENCE_RUN` / Swift `piMemoryReferenceRun`.
+`PI_REFERENCE_RUN`, and memory results use `PI_MEMORY_REFERENCE_RUN`.
 For Python records built with the base `BenchmarkResult` initializer, omitted
 memory metadata follows the benchmark name. Dataclass subclasses that generate
 their own initializer use their declared field defaults. Supply `unit` and
@@ -448,11 +445,10 @@ their own initializer use their declared field defaults. Supply `unit` and
 one of those initializers.
 `dataclasses.asdict(result)` includes both records as
 nested data with numeric `started_at_unix_seconds`. Rust fields borrow the
-public statics. Swift computed properties return the global structs with ordinary
-value semantics. The globals
-remain available without running a benchmark. C uses the handle-free
-`benchset_reference_run_for` and `benchset_reference_result_for` getters to
-select a series by benchmark ID, and `benchset_benchmark_unit` for its unit.
+public statics. The globals remain available without running a benchmark.
+C uses the handle-free `benchset_reference_run_for` and
+`benchset_reference_result_for` getters to select a series by benchmark ID,
+and `benchset_benchmark_unit` for its unit.
 The unqualified run and result getters select the CPU series.
 
 Rust callers that construct `BenchmarkResult` with a struct literal must add
@@ -461,9 +457,9 @@ Rust callers that construct `BenchmarkResult` with a struct literal must add
 
 Every multiplier is a double-precision value. It is available for completed
 results, including unstable ones. Failed/cancelled results have no multiplier:
-`None` in Python/Rust, `nil` in Swift, or a zero presence flag in C.
+`None` in Python/Rust or a zero presence flag in C.
 
-`PI_REFERENCE_RUN` / Swift `piReferenceRun` describes the final six-run
+`PI_REFERENCE_RUN` describes the final six-run
 calibration series, starting at its first warmup and ending with the final
 measurement, before final cooling. It began on **2026-10-23 at
 14:59:50.517391 UTC** (Unix seconds `1792767590.517391`); CPU temperature was
@@ -491,8 +487,7 @@ measurement**; callers can choose their own windows. The reference warmup is
 recorded provenance, not an automatic runtime setting.
 
 The metadata types are `ReferenceMachine`, `ReferenceRun` and
-`ReferenceBenchmarkResult` in Rust, Python and Swift. In Rust/Python their
-fields are:
+`ReferenceBenchmarkResult` in Rust and Python. Both languages use these fields.
 
 - `ReferenceMachine`: `name`, `short_name`, `os_name`, `os_version`,
   `cpu_architecture`, `memory_bytes` and `cpu_cores`.
@@ -502,11 +497,9 @@ fields are:
 - `ReferenceBenchmarkResult`: `benchmark` and `score` in that benchmark's
   primary unit. `results` contains one pooled entry per workload in the series.
 
-Swift uses camelCase fields, such as `shortName`, `startedAtUnixSeconds` and
-`startTemperatureC`. Python additionally offers the timezone-aware UTC
-`started_at` datetime; Swift offers `startedAt: Date` for the same instant.
-The frozen Python records use a tuple for results; Swift returns immutable
-value snapshots. Reading the Python globals does not load the native library.
+Python additionally offers the timezone-aware UTC `started_at` datetime.
+The frozen Python records use a tuple for results.
+Reading the Python globals does not load the native library.
 Their values come from the Rust-generated snapshot bundled with the package;
 builds refresh it from the same sources used to compile the native library.
 
@@ -538,10 +531,10 @@ full-precision scores, per-run counters, timing and provenance.
 
 The only editable package version is `[project].version` in `pyproject.toml`.
 The version values in `Cargo.toml`, the package's `Cargo.lock` entry and the
-Rust/Swift dependency pins below are generated copies. `benchset.__version__`
+Rust dependency pin below are generated copies. `benchset.__version__`
 and result objects read installed Python package metadata through
 `importlib.metadata`; no Python source version constant needs updating.
-Rust, C and Swift read the version compiled from the generated Cargo metadata.
+Rust and C read the version compiled from the generated Cargo metadata.
 Python builds (including metadata, sdist, wheel and editable hooks),
 `scripts/build_native.py` and `scripts/package_native.py` automatically refresh
 these copies before building. Consumers decide which versions and measurement
@@ -554,7 +547,7 @@ pinned release toolchain described under [Publishing](#publishing).
 
 ```toml
 [dependencies]
-benchset = "0.0.12"
+benchset = "0.0.13"
 # For changes from a local source checkout, use:
 # benchset = { path = "../benchset" }
 ```
@@ -607,6 +600,11 @@ Artifacts include `.a`/`.lib` for static linking and `.dylib`/`.so`/`.dll` for
 dynamic loading. `include/benchset.h` documents structures, status codes and
 lifetime rules. `examples/native/c.c` demonstrates configuration and progress.
 
+Clang clients can also import the C API as `CBenchset`. Add the archive's
+`include/` directory to the header search path and keep `module.modulemap`
+alongside `benchset.h`. Enable modules with `-fmodules` and add
+`-fcxx-modules` for C++.
+
 ```c
 /* Inside main(); callback/context are supplied by the host application. */
 if (benchset_abi_version() != BENCHSET_ABI_VERSION) return 1;
@@ -658,8 +656,9 @@ for cancellation and cleanup. The same single-use and lifetime rules apply.
 `benchset_run_all_observed` additionally accepts a result callback for streaming
 each result before the next benchmark starts. Its child handle is borrowed only
 during that callback; copy diagnostics through the single-benchmark getters.
-Returning any nonzero value stops further benchmarks. Python and Swift bindings
-use this entry point; suite ordering and stopping remain in Rust.
+Returning any nonzero value stops further benchmarks. The Python binding
+uses `benchset_run_all_configured`, which also accepts a configuration
+callback before each benchmark. Rust controls suite ordering and stopping.
 
 For example, using the initialized `config` above and no progress callback:
 
@@ -736,83 +735,6 @@ consistent build policy. The macOS dynamic library uses the install name
 `@rpath/libbenchset.dylib`; add its directory to your application's runtime
 search path (for example, `-Wl,-rpath,/path/to/benchset/lib` when linking).
 
-## Embed in Swift on macOS
-
-In Xcode, add `https://github.com/mutating/benchset.git` as a package dependency
-and select a released version. Release tags contain a `Package.swift` that
-downloads the universal ARM64/Intel static XCFramework from that version's
-GitHub Release and verifies its SHA-256 checksum. The Swift wrapper lives in
-the same repository. Rust is not required by the consumer.
-
-For a Swift manifest, add:
-
-```swift
-.package(url: "https://github.com/mutating/benchset.git", .exact("0.0.12"))
-```
-
-Add `.product(name: "Benchset", package: "benchset")` to your target's
-dependencies. Pinning a version also pins the benchmark implementation.
-For unreleased changes, build the Apple package from source as shown below
-and use `.package(path: "../benchset")` instead.
-
-For offline use, download and extract **`Benchset-Swift.zip`** from the release
-and add the extracted directory as a local package. It contains the wrapper,
-local manifest and XCFramework. Development branches use the local artifact
-path and need the build step below; release tags use the remote binary target.
-
-```swift
-import Benchset
-let runner = BenchmarkRunner()
-// Execute from a background queue; dispatch progress updates to the UI queue.
-let result = try runner.run(.multiCore, warmupSeconds: 120, measurementSeconds: 60) {
-    progress in print(progress.fraction)
-}
-if let text = result.workloadDocs["RU"] { print(text) }
-if let score = result.score, let equivalent = result.piEquivalent {
-    print("\(score) \(result.unit), \(equivalent) x \(result.referenceMachine.shortName)")
-} else {
-    print(result.status, result.reason as Any)
-}
-print(result.referenceRun.startedAt, result.referenceRun.warmupSeconds)
-let suite = try runner.runAll(warmupSeconds: 120, measurementSeconds: 60) { benchmark, progress in
-    print(benchmarkDocs(for: benchmark)["RU"] ?? "", progress.fraction)
-}
-if let fullPi = suite.aggregatedScores.piEquivalent {
-    print("Full Pi equivalent: \(fullPi) x pi")
-} else {
-    print("Full Pi equivalent unavailable")
-}
-// suite.results contains the individual BenchmarkResult values in order.
-// Another thread may call runner.cancel() while run or runAll is active.
-```
-
-The global `benchmarksDocs` dictionary is keyed by benchmark name and language.
-Read `benchmarksDocs["multi_core"]?["RU"]` before a run or pass the current
-`Benchmark` to `benchmarkDocs(for:)` in the suite progress callback.
-
-`runAll` keeps the runner reserved across both benchmarks; cancellation also
-applies between benchmarks through the native suite's cancellation token.
-Both Swift `runAll` and Python `run_all` call the Rust suite runner through C.
-Native failure/cancellation returns the
-results obtained so far with a `nil` aggregate. Wrapper errors such as allocation
-failure or an unavailable native result throw `BenchsetError`; that call returns
-no `SuiteResult`.
-
-To build the Apple package from source:
-
-```sh
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
-python scripts/package_native.py --target aarch64-apple-darwin --apple
-swift build
-```
-
-This requires a macOS SDK and `lipo`. The packager generates the XCFramework
-with standard bundle metadata and C headers; no Xcode project is required.
-The Swift test suite uses Swift Testing (Swift 6 or newer). Run it with
-`python scripts/check_native_coverage.py swift`; it also works with current
-Command Line Tools, without full Xcode. The test executable targets macOS 13
-while the library keeps the deployment target declared in `Package.swift`.
-
 ## Platforms and development
 
 Release builds target macOS ARM64/Intel, Linux x86-64/ARM64 with glibc, and
@@ -855,9 +777,11 @@ they do not enforce speed thresholds in CI.
 `python -m pytest tests/test_reference_artifacts.py` also builds and runs
 consumers of unpacked crates, source distributions, wheels and native ZIPs
 outside the checkout. The consumers exercise both memory workloads through
-Rust, C, C++, Python and both CLI entry points. Build the Apple package first
-to run the memory workloads from its unpacked Swift package and check both
-XCFramework architectures. All smoke measurements use short explicit windows.
+Rust, C, C++, Python and both CLI entry points. On macOS the tests check the
+static library exports, dynamic library install name and signature for both
+architectures. Install both targets with
+`rustup target add aarch64-apple-darwin x86_64-apple-darwin` before running
+these tests. All smoke measurements use short explicit windows.
 The [Pi equivalent test plan](tests/pi-equivalent-plan.md) records both
 rounds of independent test reviews and their deduplicated scenarios.
 
@@ -874,23 +798,19 @@ The [core centralization regression matrix](tests/core-centralization-plan.md)
 maps the shared-core contracts to characterization tests and directed mutations.
 
 Python coverage includes statements and branches, including CLI subprocesses;
-CI installs a coverage startup hook for those subprocesses. Rust and Swift each
-have independent 100% line/function/region/instantiation gates. Their current
-LLVM reports do not provide branch counters, so no separate native branch
-percentage is claimed. Only benchmark runtime and wrappers are counted;
-build/release utilities and tests are outside those coverage percentages.
+CI installs a coverage startup hook for those subprocesses. Rust has a separate
+100% line/function/region/instantiation gate. Its current LLVM reports do not
+provide branch counters, so no separate native branch percentage is claimed.
+Only the benchmark runtime and Python package count toward these percentages.
 
 ```bash
 rustup component add llvm-tools-preview
 python scripts/check_native_coverage.py rust
-python scripts/check_native_coverage.py swift
 ```
 
-Build the local XCFramework first as described above before the Swift command.
 The checker uses the pinned Rust toolchain's LLVM tools; `--llvm-tools DIR`
 can point to those tools when they are unpacked separately. Reports are written
-to `target/coverage/{rust,swift}`. CI runs Rust coverage on Linux, Windows and
-both Mac architectures, and Swift coverage on both Mac architectures.
+to `target/coverage/rust`. CI runs Rust coverage on Linux, Windows and macOS.
 
 ## Publishing
 
@@ -900,17 +820,17 @@ version. An unreleased version is built and published automatically; a version
 whose managed GitHub Release is already published is skipped. To release a new
 version, change only `[project].version` in `pyproject.toml`, commit it and push
 to `main`. Use an `X.Y.Z` version. Builds automatically synchronize the Cargo
-manifest, lockfile entry and README dependency pins; no separate version command
+manifest, lockfile entry and README dependency pin. No separate version command
 is needed. The prepared release commit freezes those generated values for all
 published source archives and tags. `python scripts/version.py --check` remains
 an optional diagnostic; it does not have to pass on an unbuilt checkout after a
 version edit.
 
 For a local native build after editing the version, use
-`python scripts/build_native.py`; for native/Swift archives use
-`python scripts/package_native.py --target <target>` (add `--apple` for the
-universal Swift package). Cargo reads its package version before `build.rs`
-runs, so direct `cargo build`/`cargo package` use the already-generated manifest.
+`python scripts/build_native.py`. For native archives use
+`python scripts/package_native.py --target <target>`. Cargo reads its package
+version before `build.rs` runs, so direct `cargo build` and `cargo package`
+use the already-generated manifest.
 Published crates contain that manifest and still build without Python. Do not
 create or move release tags manually.
 
@@ -918,27 +838,24 @@ The workflow performs these steps:
 
 1. Test the Python API/CLI and release tooling on Linux, macOS and Windows;
    test Rust and build/install wheels across all five platform targets.
-2. Build native archives, the offline Swift package and the universal
-   XCFramework. Release compilation uses Rust **1.94.1** throughout, including
-   the Linux containers; update the pin and package version together when
+2. Build one native archive per target. Release compilation uses
+   Rust **1.94.1** throughout, including the Linux containers.
+   Update the pin and package version together when
    changing the release toolchain.
-3. Compute the XCFramework archive checksum and create a detached release
-   commit containing generated version values and `Package.swift`. Its parent
-   is the tested canonical source commit; unrelated source changes are rejected.
-   `main` keeps its local development manifest.
+3. Create a detached release commit that records the tested source commit and
+   workflow run ID, even when the generated versions are already up to date.
+   Only generated version changes are allowed. The source branch stays unchanged.
 4. Build the sdist and crate from that exact release commit, then retain the
    complete, checksummed release bundle as a GitHub Actions artifact.
 5. Push `v<version>` at the prepared commit and populate a draft GitHub Release
    with the wheels, sources, native archives and checksum manifest.
 6. Publish to PyPI and crates.io, then publish the populated GitHub Release.
-   The Swift dependency URL is this repository and the same version tag.
 
 The tag and publications happen in the same workflow run: tags pushed using
 `GITHUB_TOKEN` do not trigger another release run. Only the publication job
 uses the `release` GitHub environment, OIDC `id-token: write` and
-`contents: write`; no additional Swift repository or personal token is needed.
+`contents: write`.
 Repository tag rules must allow this workflow to create the version tag.
-The Git repository and release assets must be accessible to Swift consumers.
 
 One-time publisher setup:
 

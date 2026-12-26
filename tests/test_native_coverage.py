@@ -55,7 +55,7 @@ def test_coverage_export_uses_matching_binary_profile_and_production_files(
     A valid report from a stale binary/profile would otherwise produce a false
     green gate even though the current production files were never exercised.
     """
-    source, binary, profile = (tmp_path / name for name in ('source.swift', 'tests', 'fresh.profdata'))
+    source, binary, profile = (tmp_path / name for name in ('source.rs', 'tests', 'fresh.profdata'))
     monkeypatch.setattr(coverage, 'os', SimpleNamespace(name='nt' if windows else 'posix'))
     document: dict[str, Any] = {'data': [{'files': []}]}
     calls = []
@@ -168,76 +168,8 @@ def test_rust_coverage_runs_only_the_fresh_instrumented_library_executable(  # n
         assert exported == [(llvm, executable, tmp_path / 'coverage.profdata', [production], tmp_path)]
 
 
-@pytest.mark.parametrize('architecture', ['arm64', 'x86_64'])
-@pytest.mark.parametrize('framework_available', [False, True])
-def test_swift_coverage_discards_stale_profiles_and_keeps_test_target_instrumented(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, architecture: str, framework_available: bool,
-) -> None:
-    """Collect Swift counters from this test build and the matching executable.
-
-    Old profiles, missing instrumentation, a wrong target architecture or testing
-    framework path can otherwise skip tests or report unrelated coverage.
-    """
-    monkeypatch.setattr(coverage, 'ROOT', tmp_path)
-    monkeypatch.setattr(coverage.platform, 'system', lambda: 'Darwin')
-    monkeypatch.setattr(coverage.platform, 'machine', lambda: architecture)
-    developer = tmp_path / 'developer'
-    frameworks = developer / 'Library/Developer/Frameworks'
-    frameworks.mkdir(parents=True)
-    if framework_available:
-        (frameworks / 'Testing.framework').mkdir(parents=True)
-    scratch = tmp_path / 'build'
-    stale = scratch / 'old/debug/codecov'
-    stale.mkdir(parents=True)
-    (stale / 'default.profdata').write_bytes(b'old profile')
-    report = scratch / 'fresh/debug/codecov/report.json'
-    llvm = tmp_path / 'llvm'
-    source = tmp_path / 'Sources/Benchset.swift'
-    source.parent.mkdir()
-    source.touch()
-    test_source = tmp_path / 'tests/Test.swift'
-    test_source.parent.mkdir()
-    test_source.touch()
-    calls, exported = [], []
-
-    def output(arguments: list[str]) -> str:
-        if arguments == ['xcode-select', '-p']:
-            return str(developer)
-        if arguments == ['xcrun', '--find', 'llvm-cov']:
-            return str(llvm / 'llvm-cov')
-        assert arguments == ['swift', 'test', '--scratch-path', str(scratch), '--show-codecov-path']
-        return str(report)
-
-    def run(arguments: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        assert not stale.exists()
-        calls.append(arguments)
-        assert kwargs == {'cwd': tmp_path, 'check': True}
-        return subprocess.CompletedProcess(arguments, 0)
-
-    monkeypatch.setattr(coverage, 'output', output)
-    monkeypatch.setattr(coverage.subprocess, 'run', run)
-    monkeypatch.setattr(coverage, 'export', lambda *args: exported.append(args))
-    coverage.swift(tmp_path)
-    assert len(calls) == 1
-    arguments = calls[0]
-    assert arguments[:4] == ['swift', 'test', '--scratch-path', str(scratch)]
-    assert '--disable-xctest' in arguments
-    assert '--enable-swift-testing' in arguments
-    assert '--enable-code-coverage' in arguments
-    assert arguments[arguments.index('-target') - 1:arguments.index('-target') + 3] == [
-        '-Xswiftc', '-target', '-Xswiftc', architecture + '-apple-macosx13.0',
-    ]
-    assert (str(frameworks) in arguments) is framework_available
-    if framework_available:
-        assert arguments[-8:] == ['-Xswiftc', '-F', '-Xswiftc', str(frameworks),
-                                  '-Xlinker', '-F', '-Xlinker', str(frameworks)]
-    executable = report.parent.parent / 'BenchsetPackageTests.xctest/Contents/MacOS/BenchsetPackageTests'
-    assert exported == [(llvm, executable, report.parent / 'default.profdata', [source], tmp_path)]
-
-
-@pytest.mark.parametrize('language', ['rust', 'swift'])
-def test_coverage_command_synchronizes_version_and_dispatches_requested_language(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, language: str,
+def test_coverage_command_synchronizes_version_before_rust_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Dispatch the requested gate and permit reruns in the same output directory.
 
@@ -245,7 +177,7 @@ def test_coverage_command_synchronizes_version_and_dispatches_requested_language
     destination must not prevent the next run from reaching its selected gate.
     """
     monkeypatch.setattr(coverage, 'ROOT', tmp_path)
-    monkeypatch.setattr(coverage.sys, 'argv', ['coverage', language, '--llvm-tools', str(tmp_path / 'llvm')])
+    monkeypatch.setattr(coverage.sys, 'argv', ['coverage', 'rust', '--llvm-tools', str(tmp_path / 'llvm')])
     calls: list[tuple[Any, ...]] = []
     monkeypatch.setattr(coverage, 'sync_version', lambda root: calls.append(('version', root)))
 
@@ -253,16 +185,10 @@ def test_coverage_command_synchronizes_version_and_dispatches_requested_language
         assert destination.is_dir()
         calls.append(('rust', destination, tools))
 
-    def swift(destination: Path) -> None:
-        assert destination.is_dir()
-        calls.append(('swift', destination))
-
     monkeypatch.setattr(coverage, 'rust', rust)
-    monkeypatch.setattr(coverage, 'swift', swift)
     coverage.main()
     coverage.main()
-    expected = (language, tmp_path / 'target/coverage' / language)
-    assert calls == [('version', tmp_path), (*expected, tmp_path / 'llvm') if language == 'rust' else expected] * 2
+    assert calls == [('version', tmp_path), ('rust', tmp_path / 'target/coverage/rust', tmp_path / 'llvm')] * 2
 
 
 def test_coverage_tool_output_keeps_project_directory_environment_and_text_paths(

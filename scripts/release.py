@@ -2,7 +2,7 @@
 
 Only the ``stage`` command writes to GitHub. Other commands work locally or
 read registry metadata. CI checks out a clean, detached source commit before
-preparing the snapshot; the release commit freezes generated versions and Package.swift.
+preparing the snapshot. The release commit freezes generated versions and records the run ID.
 """
 
 from __future__ import annotations
@@ -123,22 +123,6 @@ def plan(root: Path, repository: str, run_id: str, publish: bool) -> dict[str, s
     return values
 
 
-def swift_manifest(source: str, repository: str, package_version: str, checksum: str) -> str:
-    url = ('https://github.com/' + repository_name(repository) + '/releases/download/v'
-           + package_version + '/Benchset.xcframework.zip')
-    replacement = (
-        '.binaryTarget(name: "CBenchset",\n'
-        '                      url: "' + url + '",\n'
-        '                      checksum: "' + checksum + '")'
-    )
-    result, count = re.subn(
-        r'\.binaryTarget\(name:\s*"CBenchset",[^)]*\)', replacement, source,
-    )
-    if count != 1:
-        raise ValueError('Expected exactly one CBenchset binary target')
-    return result
-
-
 def collect(source: Path, destination: Path, suffixes: tuple[str, ...]) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     for path in sorted(source.rglob('*')):
@@ -151,9 +135,8 @@ def collect(source: Path, destination: Path, suffixes: tuple[str, ...]) -> None:
 
 def validate_native_files(directory: Path, package_version: str) -> None:
     expected = {'benchset-' + target + '.zip' for target in NATIVE_TARGETS}
-    expected.update(('Benchset-Swift.zip', 'Benchset.xcframework.zip'))
     if {path.name for path in directory.glob('*.zip')} != expected:
-        raise ValueError('Expected all five native archives and both Apple packages')
+        raise ValueError('Expected exactly the five native archives')
     wheels = list(directory.glob('*.whl'))
     if len(wheels) != 5 or any(
         not path.name.startswith('benchset-' + package_version + '-py3-none-') for path in wheels
@@ -189,18 +172,17 @@ def prepare(root: Path, artifacts: Path, destination: Path, repository: str, run
     source_sha = git(root, 'rev-parse', 'HEAD')
     collect(artifacts, destination, ('.whl', '.zip'))
     validate_native_files(destination, package_version)
-    checksum = digest(destination / 'Benchset.xcframework.zip')
     git(root, 'checkout', '--detach', source_sha)
     sync_version(root)
-    manifest = root / 'Package.swift'
-    manifest.write_text(swift_manifest(manifest.read_text(), repository, package_version, checksum))
-    release_files = ['Package.swift', *(name for name in VERSION_FILES if (root / name).exists())]
+    release_files = [name for name in VERSION_FILES if (root / name).exists()]
     git(root, 'add', *release_files)
     message = ('Prepare benchset ' + package_version + '\n\nBenchset-Source: ' + source_sha
                + '\nBenchset-Run: ' + run_id)
+    # Resuming a release needs a distinct commit with these trailers even when
+    # every generated version already matches the source.
     git(root, '-c', 'user.name=github-actions[bot]', '-c',
         'user.email=41898282+github-actions[bot]@users.noreply.github.com',
-        '-c', 'commit.gpgsign=false', 'commit', '-m', message, '--', *release_files)
+        '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', message, '--', *release_files)
     release_sha = git(root, 'rev-parse', 'HEAD')
     git(root, 'update-ref', BUNDLE_REF, release_sha)
     git(root, 'bundle', 'create', str((destination / 'source.bundle').resolve()), BUNDLE_REF, '^' + source_sha)
@@ -208,7 +190,7 @@ def prepare(root: Path, artifacts: Path, destination: Path, repository: str, run
         'version': package_version, 'tag': 'v' + package_version,
         'repository': repository_name(repository), 'source_sha': source_sha,
         'release_sha': release_sha, 'artifact_run_id': run_id,
-        'xcframework_sha256': checksum, 'source_bundle_sha256': digest(destination / 'source.bundle'),
+        'source_bundle_sha256': digest(destination / 'source.bundle'),
         'files': {path.name: digest(path) for path in sorted(destination.iterdir()) if path.suffix in ('.whl', '.zip')},
     })
     output({'release_sha': release_sha})
@@ -229,8 +211,6 @@ def verify(directory: Path, expected_version: str, repository: str, source_sha: 
             raise ValueError('Release artifact checksum mismatch: ' + name)
     if digest(directory / 'source.bundle') != metadata['source_bundle_sha256']:
         raise ValueError('Release source bundle checksum mismatch')
-    if digest(directory / 'Benchset.xcframework.zip') != metadata['xcframework_sha256']:
-        raise ValueError('XCFramework checksum mismatch')
     validate_native_files(directory, expected_version)
     actual = {path.name for path in directory.iterdir()
               if path.is_file() and path.name not in (PREPARED, MANIFEST, 'source.bundle', 'SHA256SUMS')}
@@ -255,9 +235,8 @@ def checkout(root: Path, directory: Path, expected_version: str, repository: str
     source_files = set(git(root, 'ls-tree', '-r', '--name-only', source_sha).splitlines())
     generated_files = [name for name in VERSION_FILES if name in source_files]
     changes = set(git(root, 'diff', '--name-only', source_sha, release_sha).splitlines())
-    allowed = {'Package.swift', *generated_files}
-    if (not changes <= allowed
-            or git(root, 'diff', '--summary', source_sha, release_sha, '--', *sorted(allowed))):
+    if (not changes.issubset(generated_files)
+            or git(root, 'diff', '--summary', source_sha, release_sha, '--', *generated_files)):
         raise ValueError('Release commit contains unexpected source changes')
     # Recompute the allowed edits from the immutable source, rather than trusting
     # arbitrary changes anywhere in a generated manifest or its documentation.
@@ -272,11 +251,6 @@ def checkout(root: Path, directory: Path, expected_version: str, repository: str
             if text != (original / name).read_text(encoding='utf-8'):
                 raise ValueError('Release commit contains unexpected source changes: ' + name)
     git(root, 'checkout', '--detach', release_sha)
-    source_manifest = git(root, 'show', source_sha + ':Package.swift') + '\n'
-    if (root / 'Package.swift').read_text() != swift_manifest(
-        source_manifest, repository, expected_version, metadata['xcframework_sha256'],
-    ):
-        raise ValueError('Release Swift manifest does not match its artifact')
     if version(root) != expected_version:
         raise ValueError('Release source version mismatch')
     sync_version(root, check=True)

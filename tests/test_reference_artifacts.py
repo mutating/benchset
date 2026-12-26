@@ -2,7 +2,7 @@
 
 These checks intentionally use fresh directories and short measurement windows.
 They do not rely on the external calibration experiment or the checkout's
-bundled native library. The Apple checks run after package_native.py --apple.
+bundled native library.
 """
 
 from __future__ import annotations
@@ -48,8 +48,8 @@ def test_artifact_checks_collect_with_only_pytest_installed(tmp_path: Path) -> N
     source, dependencies = tmp_path / 'source', tmp_path / 'pytest-only'
     source.mkdir()
     dependencies.mkdir()
-    # Reproduce the Swift-only jobs: a clean checkout, pytest and its own
-    # dependencies, with no installed benchset metadata or site startup hooks.
+    # Collect in a clean checkout with only pytest and its own dependencies.
+    # Importing the installed package must wait until a consumer actually runs.
     for directory in ('benchset', 'scripts'):
         shutil.copytree(ROOT / directory, source / directory,
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '_native'))
@@ -87,14 +87,14 @@ except importlib.metadata.PackageNotFoundError:
 else:
     raise AssertionError('the isolated checkout unexpectedly has benchset metadata')
 import pytest
-status = pytest.main(['-q', 'tests/test_reference_artifacts.py', '-k', 'swift'])
+status = pytest.main(['-q', 'tests/test_reference_artifacts.py', '--collect-only'])
 assert status == 0, status
 assert 'benchset' not in sys.modules
 '''
     result = subprocess.run([sys.executable, '-I', '-S', '-c', program, str(source), str(dependencies)],
                             cwd=source, capture_output=True, encoding='utf-8', check=False, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert '1 passed, 1 skipped' in result.stdout
+    assert 'test_unpacked_native_zip_links_its_public_header_and_library' in result.stdout
 
 
 def execute(arguments: List[str], cwd: Path, environment: Dict[str, str]) -> str:
@@ -219,12 +219,11 @@ raise SystemExit(cli.main(['--warmup=0', '--duration=.05']))
 def source_snapshot(tmp_path_factory: pytest.TempPathFactory) -> Path:
     source = tmp_path_factory.mktemp('reference-source') / 'source'
     source.mkdir()
-    for name in ('benchset', 'native', 'include', 'scripts', 'examples', 'Sources'):
+    for name in ('benchset', 'native', 'include', 'scripts', 'examples'):
         shutil.copytree(ROOT / name, source / name,
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.so', '*.dll', '*.dylib'))
-    shutil.copytree(ROOT / 'tests/swift', source / 'tests/swift')
     for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'pyproject.toml',
-                 'setup.py', 'MANIFEST.in', 'Package.swift', 'README.md', 'LICENSE'):
+                 'setup.py', 'MANIFEST.in', 'README.md', 'LICENSE'):
         shutil.copy2(ROOT / name, source / name)
     return source
 
@@ -271,6 +270,12 @@ def test_artifact_build_environment_isolates_outputs_without_changing_parent(
     assert all(os.environ[variable] == value for variable, value in inherited.items())
 
 
+def assert_packaged_headers(directory: Path) -> None:
+    """The public C header and its Clang module must travel together."""
+    for name in ('include/benchset.h', 'include/module.modulemap'):
+        assert (directory / name).read_bytes() == (ROOT / name).read_bytes()
+
+
 def test_unpacked_crate_builds_and_runs_a_public_rust_consumer(
     source_snapshot: Path, rust_tools: Tuple[Dict[str, str], str, str], tmp_path: Path,
 ) -> None:
@@ -291,6 +296,7 @@ def test_unpacked_crate_builds_and_runs_a_public_rust_consumer(
     with tarfile.open(archive) as package:
         package.extractall(unpacked_directory)
     unpacked = next(unpacked_directory.glob('benchset-*'))
+    assert_packaged_headers(unpacked)
     calibration = json.loads((unpacked / 'native/reference-calibration.json').read_text(encoding='utf-8'))
     assert calibration
     execute([cargo, 'test', '--lib', '--locked', '--offline', '--', '--test-threads=1'],
@@ -439,14 +445,6 @@ fn main() {
         assert 'pi_equivalent: None,' in output
 
 
-def test_documented_swift_dependency_pin_matches_the_package_version() -> None:
-    from scripts.version import read_version  # noqa: PLC0415
-
-    pin = re.search(r'\.exact\("([^"]+)"\)', (ROOT / 'README.md').read_text(encoding='utf-8'))
-    assert pin is not None
-    assert pin.group(1) == read_version(ROOT)
-
-
 def test_documented_cancellation_boundary_matches_runner_lifetime() -> None:
     from benchset import BenchmarkResult, BenchmarkRunner, Progress  # noqa: PLC0415
     from tests.helpers import assert_runner_reusable  # noqa: PLC0415
@@ -478,7 +476,6 @@ def test_documentation_checks_ignore_the_default_file_encoding(monkeypatch: pyte
         return original_read_text(path, encoding='ascii' if encoding is None else encoding, errors=errors)
 
     monkeypatch.setattr(Path, 'read_text', read_text)
-    test_documented_swift_dependency_pin_matches_the_package_version()
     test_documented_cancellation_boundary_matches_runner_lifetime()
 
 
@@ -874,8 +871,6 @@ def test_native_build_entrypoints_synchronize_before_invoking_cargo(
     command = [sys.executable, 'scripts/' + script]
     if script == 'package_native.py':
         command.extend(['--target', target])
-        if sys.platform == 'darwin':
-            command.append('--apple')
     execute(command, bumped_source_snapshot, environment)
     assert sync_version(bumped_source_snapshot, check=True) == '9.8.7'
     filename = 'benchset.dll' if sys.platform == 'win32' else (
@@ -887,9 +882,6 @@ def test_native_build_entrypoints_synchronize_before_invoking_cargo(
     program = ('import ctypes; lib = ctypes.CDLL(' + repr(str(library)) + '); '
                'lib.benchset_version.restype = ctypes.c_char_p; assert lib.benchset_version() == b"9.8.7"')
     execute([sys.executable, '-c', program], bumped_source_snapshot, environment)
-    if script == 'package_native.py' and sys.platform == 'darwin':
-        with zipfile.ZipFile(bumped_source_snapshot / 'release-artifacts/Benchset-Swift.zip') as archive:
-            assert '.exact("9.8.7")' in archive.read('README.md').decode('utf-8')
 
 
 def test_sdist_builds_an_installable_wheel_with_api_and_both_cli_entrypoints(
@@ -912,6 +904,7 @@ def test_sdist_builds_an_installable_wheel_with_api_and_both_cli_entrypoints(
     with tarfile.open(archive) as package:
         package.extractall(unpacked)
     source = next(unpacked.iterdir())
+    assert_packaged_headers(source)
     assert (source / 'native/build.rs').is_file()
     assert (source / 'native/src/catalog.rs').is_file()
     assert (source / 'benchset/_metadata.json').is_file()
@@ -991,14 +984,14 @@ def native_bundle(source_snapshot: Path, rust_tools: Tuple[Dict[str, str], str, 
     directory = tmp_path_factory.mktemp('native-bundle')
     with zipfile.ZipFile(archive) as package:
         package.extractall(directory)
-    assert (directory / 'include/benchset.h').read_bytes() == (ROOT / 'include/benchset.h').read_bytes()
+    assert_packaged_headers(directory)
     assert json.loads((directory / 'native/reference-calibration.json').read_text(encoding='utf-8'))
     return directory
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Mach-O install names and code signing')
 @pytest.mark.parametrize('target', ['aarch64-apple-darwin', 'x86_64-apple-darwin'])
-def test_macos_native_zip_has_relocatable_install_name_and_valid_signature(
+def test_macos_native_zip_has_expected_exports_install_name_and_signature(
     source_snapshot: Path, rust_tools: Tuple[Dict[str, str], str, str], tmp_path: Path, target: str,
 ) -> None:
     environment, _cargo, _host = rust_tools
@@ -1010,6 +1003,31 @@ def test_macos_native_zip_has_relocatable_install_name_and_valid_signature(
     identity = execute(['otool', '-D', str(library)], tmp_path, dict(os.environ))
     assert identity.splitlines()[1:] == ['@rpath/libbenchset.dylib']
     execute(['codesign', '--verify', '--strict', str(library)], tmp_path, dict(os.environ))
+
+    architecture = 'arm64' if target.startswith('aarch64-') else 'x86_64'
+    # A plain #include still compiles if the archive loses its Clang module.
+    for suffix in ('c', 'cpp', 'm'):
+        directive = '@import CBenchset;' if suffix == 'm' else '#pragma clang module import CBenchset'
+        (tmp_path / ('consumer.' + suffix)).write_text(
+            directive + '\nint main(void) { return benchset_abi_version() != BENCHSET_ABI_VERSION; }\n',
+            encoding='utf-8',
+        )
+    execute(['clang', '-arch', architecture, '-fmodules', '-fcxx-modules', '-fmodules-cache-path=modules', '-Iinclude',
+             '-fsyntax-only', 'consumer.c', 'consumer.cpp', 'consumer.m'], tmp_path, environment)
+
+    library = tmp_path / 'lib/libbenchset.a'
+    # Inspect the exported machine-code symbols. Rust's archive also ships
+    # auxiliary bitcode that an older Apple LLVM reader cannot parse.
+    symbols = execute(['nm', '--no-llvm-bc', '-arch', architecture, '-gU', str(library)],
+                      tmp_path, environment)
+    exported = {line.split()[-1] for line in symbols.splitlines() if line.split()}
+    for name in ('benchset_reference_machine', 'benchset_reference_run',
+                 'benchset_reference_result', 'benchset_result_v2', 'benchset_result_v3',
+                 'benchset_reference_run_for', 'benchset_reference_result_for',
+                 'benchset_benchmark_unit', 'benchset_benchmark_match_catalog',
+                 'benchset_benchmarks_docs', 'benchset_benchmark_docs',
+                 'benchset_result_v4', 'benchset_suite_result_v2', 'benchset_run_all_observed'):
+        assert '_' + name in exported, (architecture, name)
 
 
 def test_unpacked_native_zip_links_its_public_header_and_library(
@@ -1103,245 +1121,3 @@ int main(void) {
                     assert equivalent > 0
                     assert math.isclose(equivalent, score / 47231.227029007096,
                                         rel_tol=5e-6, abs_tol=0.000501 / 47231.227029007096)
-
-
-@pytest.mark.skipif(sys.platform != 'darwin', reason='XCFramework and Swift package target macOS')
-def test_unpacked_swift_package_public_consumer_and_both_xcframework_slices(  # noqa: PLR0915 - one complete offline package and public consumer
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Exercise shipped Swift types without @testable and inspect both native slices.
-
-    Explicit types and realistic progress/sample diagnostics catch accidental
-    loss of public visibility, which privileged Swift unit imports cannot detect.
-    """
-    archive = ROOT / 'release-artifacts/Benchset-Swift.zip'
-    if not archive.is_file():
-        pytest.skip('Build the offline Swift ZIP with package_native.py --apple first')
-    package = tmp_path / 'Benchset-π-🍓' / 'Benchset'
-    with zipfile.ZipFile(archive) as bundle:
-        bundle.extractall(package)
-    framework = package / 'Artifacts/Benchset.xcframework/macos-arm64_x86_64'
-    assert (framework / 'Headers/benchset.h').read_bytes() == (ROOT / 'include/benchset.h').read_bytes()
-    assert (package / 'Sources/Benchset/Benchset.swift').read_bytes() == (ROOT / 'Sources/Benchset/Benchset.swift').read_bytes()
-    assert json.loads((package / 'native/reference-calibration.json').read_text(encoding='utf-8'))
-    library = framework / 'libbenchset.a'
-    remote_bundle = tmp_path / 'remote-artifact'
-    with zipfile.ZipFile(ROOT / 'release-artifacts/Benchset.xcframework.zip') as bundle:
-        bundle.extractall(remote_bundle)
-    remote_framework = remote_bundle / 'Benchset.xcframework/macos-arm64_x86_64'
-    assert (remote_framework / 'Headers/benchset.h').read_bytes() == (framework / 'Headers/benchset.h').read_bytes()
-    assert (remote_framework / 'libbenchset.a').read_bytes() == library.read_bytes()
-    environment = dict(os.environ)
-    environment.pop('PYTHONPATH', None)
-    for architecture in ('arm64', 'x86_64'):
-        # Inspect the exported machine-code symbols. Rust's archive also ships
-        # auxiliary bitcode that an older Apple LLVM reader cannot parse.
-        symbols = execute(['nm', '--no-llvm-bc', '-arch', architecture, '-gU', str(library)],
-                          tmp_path, environment)
-        exported = {line.split()[-1] for line in symbols.splitlines() if line.split()}
-        for name in ('benchset_reference_machine', 'benchset_reference_run',
-                     'benchset_reference_result', 'benchset_result_v2', 'benchset_result_v3',
-                     'benchset_reference_run_for', 'benchset_reference_result_for',
-                     'benchset_benchmark_unit', 'benchset_benchmark_match_catalog',
-                     'benchset_benchmarks_docs', 'benchset_benchmark_docs',
-                     'benchset_result_v4', 'benchset_suite_result_v2'):
-            assert '_' + name in exported, (architecture, name)
-    consumer = tmp_path / 'consumer-π'
-    (consumer / 'Sources/Consumer').mkdir(parents=True)
-    descriptions = consumer / 'Sources/HostDescriptions'
-    descriptions.mkdir(parents=True)
-    (descriptions / 'Descriptions.swift').write_text('''
-import Benchset
-extension Benchmark {
-    public var docs: [String: String] { ["EN": "Host documentation"] }
-}
-extension BenchmarkResult {
-    public var docs: [String: String] { benchmark.docs }
-}
-''', encoding='utf-8')
-    (consumer / 'Package.swift').write_text(
-        '// swift-tools-version:5.3\nimport PackageDescription\n'
-        'let package = Package(name: "Consumer", platforms: [.macOS(.v10_12)], '
-        'dependencies: [.package(path: ' + json.dumps(str(package), ensure_ascii=False) + ')], '
-        'targets: [.target(name: "HostDescriptions", dependencies: [.product(name: "Benchset", package: "Benchset")]), '
-        '.target(name: "Consumer", dependencies: ["HostDescriptions", .product(name: "Benchset", package: "Benchset")])])\n',
-        encoding='utf-8',
-    )
-    example = (ROOT / 'examples/native/swift.swift').read_text(encoding='utf-8')
-    main = consumer / 'Sources/Consumer/main.swift'
-    source = '''
-import Benchset
-import Dispatch
-import HostDescriptions
-
-// Existing clients can exhaustively handle the original public error cases.
-func describeLegacyError(_ error: BenchsetError) -> String {
-    switch error {
-    case .alreadyRunning: return "busy"
-    case .allocationFailed: return "allocation"
-    case .resultUnavailable: return "result"
-    }
-}
-precondition(describeLegacyError(.alreadyRunning) == "busy")
-precondition(describeLegacyError(.allocationFailed) == "allocation")
-precondition(describeLegacyError(.resultUnavailable) == "result")
-let docs: [String: [String: String]] = benchmarksDocs
-precondition(Benchmark.singleCore.docs == ["EN": "Host documentation"])
-precondition(benchmarkDocs(for: .singleCore) == docs["single_core"])
-precondition(docs.count == 4)
-precondition(docs["memory_latency"]?["EN"]?.contains("dependent read") == true)
-precondition(docs["memory_latency"]?["RU"]?.contains("зависимого чтения") == true)
-
-// Invalid timing exercises the public suite surface without doing benchmark work.
-let suite: SuiteResult = try BenchmarkRunner().runAll(warmupSeconds: -1, measurementSeconds: 0.05)
-let suiteResults: [BenchmarkResult] = suite.results
-let suiteScores: AggregatedScores = suite.aggregatedScores
-let suiteEquivalent: Double? = suiteScores.piEquivalent
-precondition(suiteResults.count == 1 && suiteResults[0].benchmark == .singleCore)
-precondition(!suiteResults[0].success && suiteEquivalent == nil)
-precondition(SuiteResult(results: suiteResults).aggregatedScores.piEquivalent == nil)
-precondition(suiteResults[0].docs == ["EN": "Host documentation"])
-precondition(suiteResults[0].workloadDocs == docs["single_core"])
-precondition(Set(suiteResults[0].workloadDocs.keys) == ["EN", "RU"])
-
-// First access to the Swift calibration globals happens concurrently inside a live callback.
-let coldRunner = BenchmarkRunner()
-let coldFailure = try coldRunner.run(.singleCore, warmupSeconds: -1, measurementSeconds: 0.05)
-precondition(!coldFailure.success)
-var observedReference = false
-var activeDocs: [String: String]?
-let coldCancelled = try coldRunner.runAll(warmupSeconds: 10, measurementSeconds: 1) { benchmark, progress in
-    precondition(progress.workers >= 1 && (0...1).contains(progress.fraction))
-    precondition(progress.phaseElapsedSeconds >= 0)
-    precondition(progress.phaseDurationSeconds == (progress.phase == 1 ? 10 : 1))
-    print("Progress", progress.iterations)
-    if progress.phase == 1 || progress.phase == 2 {
-        precondition(benchmark == .singleCore)
-        activeDocs = benchmarkDocs(for: benchmark)
-        observedReference = true
-        DispatchQueue.concurrentPerform(iterations: 8) { _ in
-            let machine: ReferenceMachine = coldFailure.referenceMachine
-            let reference: ReferenceRun = coldFailure.referenceRun
-            precondition(machine.shortName == "pi" && reference.results.count == 2)
-        }
-        coldRunner.cancel()
-    }
-}
-precondition(observedReference && coldCancelled.results.count == 1)
-precondition(coldCancelled.results[0].status == 1)
-precondition(activeDocs == coldCancelled.results[0].workloadDocs && activeDocs == docs["single_core"])
-''' + example + '''
-print("Example outcome", result.status)
-let typedMachine: ReferenceMachine = machine
-let typedReference: ReferenceRun = reference
-precondition(machine.name == "Raspberry Pi 5 Model B Rev 1.0")
-precondition(machine.shortName == "pi")
-precondition(machine.osName == "Ubuntu Server" && machine.osVersion == "26.04 LTS")
-precondition(machine.cpuArchitecture == "aarch64")
-precondition(machine.memoryBytes == UInt64(8589934592) && machine.cpuCores == 4)
-precondition(piReferenceMachine.name == machine.name)
-precondition(reference.startedAtUnixSeconds == 1792767590.517391)
-precondition(reference.startedAt.timeIntervalSince1970 == reference.startedAtUnixSeconds)
-precondition(reference.startTemperatureC == 41.35 && reference.endTemperatureC == 66.65)
-precondition(reference.warmupSeconds == 1248)
-let scores = Dictionary(uniqueKeysWithValues: reference.results.map { ($0.benchmark, $0.score) })
-precondition(scores == ["single_core": 47231.227029007096, "multi_core": 181953.17419139884])
-func expectMeasurementOutcome(_ result: BenchmarkResult, unit: String, referenceScore: Double,
-                              warmup: Double, measurement: Double) {
-    precondition(!result.workloadDocs.isEmpty && result.workloadDocs == benchmarkDocs(for: result.benchmark))
-    precondition(result.workers >= 1 && result.elapsedSeconds >= 0)
-    precondition(result.unit == unit)
-    precondition(result.warmupSeconds == warmup && result.measurementSeconds == measurement)
-    precondition(result.samples.reduce(UInt64(0)) { $0 + $1.iterations } == result.iterations)
-    for sample in result.samples {
-        precondition(sample.elapsedSeconds >= 0 && sample.durationSeconds > 0)
-        precondition(sample.iterationsPerSecond == Double(sample.iterations) / sample.durationSeconds)
-    }
-    if let variation = result.variationPercent { precondition(variation.isFinite && variation >= 0) }
-    precondition(!result.unstable || result.variationPercent != nil)
-    print("Diagnostics", result.checksum, result.samples.count)
-    if result.success {
-        precondition(result.score != nil && result.piEquivalent != nil)
-        let score = result.score!
-        let rate = Double(result.iterations) / result.elapsedSeconds
-        precondition(score > 0)
-        switch result.benchmark {
-        case .singleCore, .multiCore: precondition(score == rate)
-        case .memoryBandwidth: precondition(score == rate * 393_216 / 1e9)
-        case .memoryLatency:
-            precondition(result.workers == 1 && score == 1e9 / (rate * 1_024))
-        }
-        let ratio = result.benchmark == .memoryLatency ? referenceScore / score : score / referenceScore
-        precondition(result.piEquivalent == ratio)
-    } else {
-        precondition(result.status == 2)
-        precondition(result.reason == "measurement window was too short to complete any work")
-        precondition(result.iterations == 0)
-        precondition(result.score == nil && result.piEquivalent == nil)
-    }
-}
-expectMeasurementOutcome(result, unit: "iterations/s", referenceScore: scores["single_core"]!, warmup: 0.1, measurement: 0.2)
-for (benchmark, name) in [(Benchmark.singleCore, "single_core"), (.multiCore, "multi_core")] {
-    let result = try BenchmarkRunner().run(benchmark, warmupSeconds: 0, measurementSeconds: 0.05)
-    let resultMachine: ReferenceMachine = result.referenceMachine
-    let resultReference: ReferenceRun = result.referenceRun
-    precondition(resultMachine.name == machine.name && resultMachine.shortName == machine.shortName)
-    precondition(resultMachine.memoryBytes == machine.memoryBytes && resultMachine.cpuCores == machine.cpuCores)
-    precondition(resultReference.startedAtUnixSeconds == reference.startedAtUnixSeconds)
-    precondition(resultReference.warmupSeconds == reference.warmupSeconds)
-    let resultScores = Dictionary(uniqueKeysWithValues: resultReference.results.map { ($0.benchmark, $0.score) })
-    precondition(resultScores == scores)
-    expectMeasurementOutcome(result, unit: "iterations/s", referenceScore: scores[name]!, warmup: 0, measurement: 0.05)
-}
-let memory: ReferenceRun = piMemoryReferenceRun
-let memoryCases: [(Benchmark, String)] = [(.memoryBandwidth, "GB/s"), (.memoryLatency, "ns/access")]
-precondition(memory.results.map { $0.benchmark } == ["memory_bandwidth", "memory_latency"])
-precondition(memory.startedAtUnixSeconds != reference.startedAtUnixSeconds)
-for ((benchmark, unit), calibration) in zip(memoryCases, memory.results) {
-    let result = try BenchmarkRunner().run(benchmark, warmupSeconds: 0, measurementSeconds: 0.25)
-    precondition(result.success, result.reason ?? "Memory benchmark failed")
-    precondition(result.benchmark == benchmark)
-    precondition(result.referenceRun.startedAtUnixSeconds == memory.startedAtUnixSeconds)
-    precondition(result.referenceRun.results.map { $0.score } == memory.results.map { $0.score })
-    expectMeasurementOutcome(result, unit: unit, referenceScore: calibration.score, warmup: 0, measurement: 0.25)
-}
-print("Public Swift memory consumer verified")
-var copiedResults = result.referenceRun.results
-copiedResults.removeAll()
-precondition(result.referenceRun.results.count == 2 && piReferenceRun.results.count == 2)
-print("Public Swift pi consumer verified")
-'''
-    main.write_text(source, encoding='utf-8')
-    # No test-only macOS 13 target override: exercise the shipped deployment target.
-    output = execute(['swift', 'run', 'Consumer'], consumer, environment)
-    assert 'Public Swift pi consumer verified' in output
-    assert 'Public Swift memory consumer verified' in output
-    assert 'Reference: Raspberry Pi 5 Model B Rev 1.0 (pi)' in output
-    if 'Example outcome 0\n' in output:
-        record = re.search(r'benchset \S+: ([\d.eE+-]+) iterations/s, ([\d.eE+-]+) x pi', output)
-        assert record is not None
-        score, equivalent = map(float, record.groups())
-        assert score > 0
-        assert math.isclose(equivalent, score / 47231.227029007096, rel_tol=1e-12)
-    else:
-        assert 'Example outcome 2\n' in output
-        assert 'measurement window was too short to complete any work' in output
-    try:
-        with monkeypatch.context() as scoped:
-            # Swift emits the Unicode source path as UTF-8 even with an ASCII parent locale.
-            scoped.setattr(subprocess, '_text_encoding', lambda: 'ascii', raising=False)
-            scoped.setattr(locale, 'getpreferredencoding', lambda _setlocale=True: 'ascii')
-            for expression in (
-                'mutableResult.referenceMachine = piReferenceMachine',
-                'mutableResult.referenceRun = piReferenceRun',
-                'var mutableReference = result.referenceRun\nmutableReference.results.removeAll()',
-            ):
-                main.write_text(source + '\nvar mutableResult = result\n' + expression + '\n', encoding='utf-8')
-                rejected = subprocess.run(['swift', 'build', '--target', 'Consumer'], cwd=consumer,
-                                          env=environment, capture_output=True, encoding='utf-8',
-                                          check=False, timeout=300)
-                diagnostic = rejected.stdout + rejected.stderr
-                assert rejected.returncode != 0, expression
-                assert 'get-only property' in diagnostic or "'let' constant" in diagnostic, diagnostic
-    finally:
-        main.write_text(source, encoding='utf-8')
