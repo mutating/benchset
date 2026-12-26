@@ -547,7 +547,7 @@ pinned release toolchain described under [Publishing](#publishing).
 
 ```toml
 [dependencies]
-benchset = "0.0.12"
+benchset = "0.0.13"
 # For changes from a local source checkout, use:
 # benchset = { path = "../benchset" }
 ```
