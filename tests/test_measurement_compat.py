@@ -20,10 +20,10 @@ from dataclasses import (
 )
 from enum import Enum, IntEnum
 from functools import wraps
-from inspect import Parameter, getfullargspec, signature, unwrap
+from inspect import Parameter, getfullargspec, isfunction, signature, unwrap
 from io import BytesIO
 from types import SimpleNamespace
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type, Union
 
 import pytest
 
@@ -407,7 +407,7 @@ def test_slotted_mixin_retains_its_own_schema(base: type) -> None:
     The mixin has no instance dictionary. A snapshot field adapter on its
     original schema would therefore break asdict even on pre-existing instances.
     """
-    mixin = make_dataclass('Mixin', [('mode', str, 'manual')], frozen=True, slots=True)
+    mixin = make_dataclass('Mixin', [('mode', str, 'manual')], frozen=True, **_slot_options(True))
     item = mixin()
     original = vars(mixin)['__dataclass_fields__']
     type('Client', (mixin, base), {})
@@ -711,8 +711,9 @@ def test_handwritten_constructor_receives_original_profile(decorated: bool, expo
     """Intercept redundant settings before a client binds and validates its own keyword.
 
     Both an annotated dataclass and a plain subclass can accept the profile
-    explicitly while forwarding remaining fields to super. The plain class
-    has only a default to identify its label after JSON sorting. Keep
+    explicitly while forwarding remaining fields to super. Give the plain
+    constructor eager annotations and only a default to identify its label
+    after JSON sorting. Before 3.14, __annotate__ is just client metadata. Keep
     reflection, explicit labels, auto inputs and the caller's data intact.
     Capture the forwarded arguments before super() normalizes the record
     to check that owning mode does not hide the other measurement fields.
@@ -727,7 +728,9 @@ def test_handwritten_constructor_receives_original_profile(decorated: bool, expo
         object.__setattr__(self, 'mode', mode)
 
     if not decorated:
-        initialize.__annotations__.pop('mode', None)
+        initialize.__annotations__ = {}
+        if sys.version_info < (3, 14):
+            vars(initialize)['__annotate__'] = object()
     model: Any = type('Report', (BenchmarkResult,), {'__init__': initialize})
     if decorated:
         model.__annotations__ = {'mode': str}
@@ -744,6 +747,141 @@ def test_handwritten_constructor_receives_original_profile(decorated: bool, expo
     assert tuple(forwarded[-1][name] for name in _POLICY[1:]) == (3, 92, True)
     assert signature(model.__init__) == signature(initialize)
     assert getfullargspec(model.__init__) == getfullargspec(initialize)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason='requires deferred function annotations')
+@pytest.mark.parametrize('decorated', [False, True])
+def test_handwritten_constructor_can_reference_its_own_class(decorated: bool) -> None:
+    """A profile adapter must let Python bind the class before resolving its name.
+
+    Check both the direct __wrapped__ link used by decorators and
+    getfullargspec, which ignores it, before the first allocation. A frozen
+    dataclass also inspects its constructor before the local name is bound.
+    """
+    def decorate(model: type) -> type:
+        return dataclass(frozen=True)(model) if decorated else model
+
+    @decorate
+    class Report(BenchmarkResult):
+        def __init__(self, *args: Any, mode: str = 'prod', source: Optional[Report] = None, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            object.__setattr__(self, 'mode', mode)
+            object.__setattr__(self, 'source', source)
+
+    init: Any = Report.__init__
+    original = unwrap(init)
+    assert init.__wrapped__ is original
+    expected = signature(original)
+    assert expected.parameters['source'].annotation == Optional[Report]
+    assert signature(init) == signature(init, follow_wrapped=False) == expected
+    assert getfullargspec(init) == getfullargspec(original)
+    assert init.__annotations__ == original.__annotations__
+    assert signature(Report) == expected.replace(parameters=list(expected.parameters.values())[1:])
+    row = vars(BenchmarkResult('single_core', measurement_seconds=3))
+    saved: Any = Report(**row)
+    assert saved.mode == 'prod'
+    assert signature(saved.__init__) == signature(Report)
+    child: Any = Report(**{**row, 'mode': 'dev'}, source=saved)
+    assert child.mode == 'dev'
+    assert child.source is saved
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason='requires deferred function annotations')
+@pytest.mark.parametrize('already_bound', [False, True])
+def test_handwritten_constructor_preserves_late_annotation_bindings(already_bound: bool) -> None:
+    """An unrelated annotation can be missing or rebound after the client class body.
+
+    Use a private module namespace to change the binding without touching
+    test globals. Neither string inspection nor an ordinary call should
+    freeze External. A sorted export needs the type behind the Label alias
+    even when External is still unknown.
+    """
+    from annotationlib import Format  # type: ignore[import-not-found]  # noqa: PLC0415
+
+    namespace: Dict[str, Any] = {'BenchmarkResult': BenchmarkResult, 'Label': str}
+    if already_bound:
+        namespace['External'] = int
+    exec("""class Report(BenchmarkResult):
+    def __init__(self, *args, mode: Label = 'prod', source: External = None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        object.__setattr__(self, 'mode', mode)
+""", namespace)
+    model = namespace['Report']
+    original = unwrap(model.__init__)
+    for target in (model, model.__init__):
+        params = signature(target, annotation_format=Format.STRING).parameters  # type: ignore[call-arg]
+        assert (params['mode'].annotation, params['source'].annotation) == ('Label', 'External')
+    assert model('single_core').mode == 'prod'
+    if already_bound:
+        namespace['External'] = model
+    row = dict(sorted(vars(BenchmarkResult('single_core', measurement_seconds=3)).items()))
+    assert model(**row).mode == 'prod'
+    namespace['External'] = model
+    assert signature(model.__init__).parameters['source'].annotation is model
+    assert getfullargspec(model.__init__) == getfullargspec(original)
+
+
+def test_handwritten_constructor_keeps_function_copy_semantics() -> None:
+    """Reflection and copying must keep treating an adapted constructor as a function.
+
+    Inspect both sides of the first export, since a cached field schema
+    can otherwise make an initially copyable constructor fail to copy.
+    """
+    class Report(BenchmarkResult):
+        def __init__(self, *args: Any, mode: str = 'prod', **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            object.__setattr__(self, 'mode', mode)
+
+    init = Report.__init__
+    assert isfunction(init)
+    assert copy.copy(init) is init
+    assert Report(**vars(BenchmarkResult('single_core'))).mode == 'prod'
+    assert copy.deepcopy(init) is init
+
+
+@pytest.mark.parametrize('dispatch', ['direct', 'parent', 'wrapped'])
+def test_handwritten_constructor_forwarding_to_captured_initializer(dispatch: str) -> None:
+    """A captured dataclass initializer still needs docs and policy adaptation.
+
+    Save the generated function before any allocation so calling it bypasses
+    later changes on Base. A named parent call retrieves the unbound
+    constructor while a replay is pending. Remove a type-only name so this
+    lookup must leave annotations deferred on Python 3.14. With wraps,
+    both reflection APIs must keep reporting the published base signature.
+    """
+    @dataclass(frozen=True)
+    class Base(BenchmarkResult):
+        host: str = 'local'
+
+    initialize = Base.__init__
+
+    class Source:
+        pass
+
+    def expose(method: Any) -> Any:
+        return wraps(initialize)(method) if dispatch == 'wrapped' else method
+
+    class Report(Base):
+        @expose
+        def __init__(self, *args: Any, mode: str = 'prod', source: Optional[Source] = None, **kwargs: Any) -> None:
+            initialize(self, *args, **kwargs)
+            object.__setattr__(self, 'mode', mode)
+            object.__setattr__(self, 'source', source)
+
+    class Child(Report):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            Report.__init__(self, *args, **kwargs)
+
+    model = Child if dispatch == 'parent' else Report
+    del Source
+    row = vars(BenchmarkResult('single_core', mode='auto', confidence_percent=98, target_met=False))
+    saved = model(**{**row, 'host': 'client', 'docs': {'name': 'custom'}})
+    assert saved.docs == {'name': 'custom'}
+    assert (saved.host, saved.mode, saved.confidence_percent, saved.target_met) == ('client', 'auto', 98, False)
+    if dispatch == 'wrapped':
+        assert signature(Report.__init__, follow_wrapped=False) == signature(initialize)
+        assert getfullargspec(Report.__init__) == getfullargspec(initialize)
+    assert replace(saved, confidence_percent=99).confidence_percent == 99
 
 
 @pytest.mark.parametrize('source', ['vars', 'init', 'adapter'])
@@ -853,10 +991,11 @@ def test_validation_row_preserves_client_inputs() -> None:
     assert prepare(fixed) is fixed
 
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason='keyword-only fields require Python 3.10')
 @pytest.mark.parametrize('name', _POLICY)
 def test_consumer_annotation_stays_required(name: str) -> None:
     """Do not let a newly inherited class default turn an existing required keyword into an optional one."""
+    if sys.version_info < (3, 10):
+        pytest.skip('keyword-only fields require Python 3.10')
     client = make_dataclass('Client', [(name, str)], bases=(BenchmarkResult,), frozen=True, kw_only=True)
     with pytest.raises(TypeError, match=name):
         client('single_core')
@@ -1253,7 +1392,9 @@ def test_replay_respects_a_metaclass_initializer_descriptor(monkeypatch: pytest.
     class Client(BenchmarkResult, metaclass=Meta):
         tag: str = 'host'
 
-    item = Client('single_core', mode='auto')
+    # On 3.8 and 3.9 only the base signature describes the adapted keywords.
+    client: Type[BenchmarkResult] = Client
+    item = client('single_core', mode='auto')
     original = Client.__init__
     seen = []
 
@@ -1851,7 +1992,7 @@ def test_old_archive_with_client_mode_property(monkeypatch: pytest.MonkeyPatch, 
 def test_client_can_defer_duration_slot_until_after_construction() -> None:
     """A draft result may fill its duration slot later. Reading the unset slot in the constructor breaks legacy callers."""
     model = make_dataclass('Draft', [('measurement_seconds', float, field(init=False, repr=False, compare=False))],
-                           bases=(BenchmarkResult,), frozen=True, slots=True)
+                           bases=(BenchmarkResult,), frozen=True, **_slot_options(True))
     item = model('single_core')
     object.__setattr__(item, 'measurement_seconds', 3)
     assert item.measurement_seconds == 3
@@ -2322,7 +2463,7 @@ def test_slotted_reader_replaces_previous_auto_policy(own: Any) -> None:
     and its bare row, including fields with a name already used by the client.
     """
     columns = [(own, str, 'local')] if own else []
-    client: Any = make_dataclass('Saved', [*columns, ('tag', str, '')], bases=(BenchmarkResult,), slots=True, frozen=True)
+    client: Any = make_dataclass('Saved', [*columns, ('tag', str, '')], bases=(BenchmarkResult,), frozen=True, **_slot_options(True))
     fixed = client('single_core', measurement_seconds=4, tag='old')
     state = fixed.__reduce_ex__(4)[2]
     for data in (state, getattr(state, 'payload', state)):
@@ -2344,7 +2485,7 @@ def test_slotted_reader_understands_custom_getter(monkeypatch: pytest.MonkeyPatc
         return [() if f.name == 'samples' else getattr(item, f.name) for f in fields(item)]
 
     client: Any = make_dataclass('Summary', [('tag', str, '')], bases=(BenchmarkResult,), namespace={'__module__': __name__},
-                                 slots=True, frozen=True)
+                                 frozen=True, **_slot_options(True))
     # Python 3.10 unconditionally installs its own getter during decoration.
     client.__getstate__ = save
     monkeypatch.setitem(globals(), 'Summary', client)
@@ -2455,7 +2596,7 @@ def test_slotted_auto_pickle_keeps_the_entire_record(monkeypatch: pytest.MonkeyP
     A trailing client field catches any policy columns shifted into its slot.
     """
     model: Any = make_dataclass('Remote', [('host', str, 'local')], bases=(BenchmarkResult,),
-                                frozen=True, slots=True, namespace={'__module__': __name__})
+                                frozen=True, namespace={'__module__': __name__}, **_slot_options(True))
     monkeypatch.setitem(globals(), 'Remote', model)
     item = model('single_core', measurement_seconds=limit, mode='auto', confidence_percent=99,
                  max_deviation_percent=3, target_met=False, host='other')
@@ -2488,7 +2629,7 @@ def test_fixed_slot_writer_keeps_client_columns(monkeypatch: pytest.MonkeyPatch,
     current reader reconstructs the fixed settings omitted from the wire.
     """
     model: Any = make_dataclass('Logged', [(name, str, 'manual'), ('host', str, 'local')], bases=(BenchmarkResult,),
-                                frozen=True, slots=True, namespace={'__module__': __name__})
+                                frozen=True, namespace={'__module__': __name__}, **_slot_options(True))
     monkeypatch.setitem(globals(), 'Logged', model)
     record = model('single_core', measurement_seconds=30, host='server')
     state = record.__reduce_ex__(protocol)[2]
@@ -2509,13 +2650,7 @@ def test_fixed_consumer_keeps_pre_auto_payload(benchmark: str) -> None:
     assert asdict(pickle.loads(pickle.dumps(item))) == asdict(item)
 
 
-@pytest.mark.parametrize('allocate', [False, True])
-def test_dill_preserves_local_client_hooks(allocate: bool) -> None:
-    """Local classes travel by value in dill, including their allocation or validation hook.
-
-    After a round trip, exercise the hook again through replace. A wrapper
-    pointing dill at the wrong module pulls in unpicklable context variables.
-    """
+def _local_class_serializer() -> Any:
     dill = pytest.importorskip('dill')
     if sys.version_info >= (3, 15):
         try:
@@ -2524,6 +2659,37 @@ def test_dill_preserves_local_client_hooks(allocate: bool) -> None:
             if error.name != 'co_lnotab':
                 raise
             pytest.skip('Installed dill still requires code.co_lnotab')
+    return dill
+
+
+def test_dill_preserves_handwritten_constructor() -> None:
+    """Shipping a local result by value must preserve its profile adapter.
+
+    Replay a sorted export both before and after serialization. This primes
+    the schema cache and verifies the restored class can adapt a fresh row.
+    """
+    dill = _local_class_serializer()
+
+    class Report(BenchmarkResult):
+        def __init__(self, *args: Any, mode: str = 'prod', **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            object.__setattr__(self, 'mode', mode)
+
+    row = dict(sorted(vars(BenchmarkResult('single_core', measurement_seconds=3)).items()))
+    saved = Report(**row)
+    restored = dill.loads(dill.dumps(saved))
+    assert restored.mode == type(restored)(**row).mode == 'prod'
+    assert signature(type(restored).__init__) == signature(Report.__init__)
+
+
+@pytest.mark.parametrize('allocate', [False, True])
+def test_dill_preserves_local_client_hooks(allocate: bool) -> None:
+    """Local classes travel by value in dill, including their allocation or validation hook.
+
+    After a round trip, exercise the hook again through replace. A wrapper
+    pointing dill at the wrong module pulls in unpicklable context variables.
+    """
+    dill = _local_class_serializer()
 
     @dataclass(frozen=True)
     class Logged(BenchmarkResult):
@@ -2538,7 +2704,8 @@ def test_dill_preserves_local_client_hooks(allocate: bool) -> None:
             def __post_init__(self) -> None:
                 object.__setattr__(self, 'host', self.host.upper())
 
-    item: Any = Logged('single_core', mode='auto', confidence_percent=98, target_met=False)
+    client: Type[BenchmarkResult] = Logged
+    item = client('single_core', mode='auto', confidence_percent=98, target_met=False)
     restored = dill.loads(dill.dumps(item))
     assert asdict(restored) == asdict(item)
     updated = replace(restored, host='server')

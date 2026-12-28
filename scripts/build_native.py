@@ -16,4 +16,5 @@ if __name__ == '__main__':
     filename = 'benchset.dll' if sys.platform == 'win32' else (
         'libbenchset.dylib' if sys.platform == 'darwin' else 'libbenchset.so'
     )
-    print(publish(ROOT / 'benchset', target_directory(ROOT) / 'release' / filename, metadata))
+    installed = publish(ROOT / 'benchset', target_directory(ROOT) / 'release' / filename, metadata)
+    sys.stdout.write(f'{installed}\n')

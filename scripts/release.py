@@ -82,13 +82,12 @@ def github_release(repository: str, tag: str) -> Any:
 
 
 def output(values: dict[str, str]) -> None:
-    for key, value in values.items():
-        print(key + '=' + value)
+    records = ''.join(f'{key}={value}\n' for key, value in values.items())
+    sys.stdout.write(records)
     filename = os.environ.get('GITHUB_OUTPUT')
     if filename:
         with Path(filename).open('a') as destination:
-            for key, value in values.items():
-                destination.write(key + '=' + value + '\n')
+            destination.write(records)
 
 
 def plan(root: Path, repository: str, run_id: str, publish: bool) -> dict[str, str]:
@@ -352,5 +351,5 @@ if __name__ == '__main__':
     try:
         main()
     except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
-        print('Release failed: ' + str(error), file=sys.stderr)
+        sys.stderr.write(f'Release failed: {error}\n')
         sys.exit(1)

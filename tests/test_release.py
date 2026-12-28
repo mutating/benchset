@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
+from packaging.requirements import Requirement
 
 from scripts import release
 
@@ -178,15 +179,24 @@ def test_release_collection_rejects_ambiguous_artifact_names(tmp_path: Path, sec
 
 @pytest.mark.parametrize('dependency', ['pytest', 'mypy', 'build', 'filelock'])
 def test_release_checks_install_executable_test_dependencies(dependency: str) -> None:
+    """Match the release job's test tools to the pins for its Python version.
+
+    Evaluate dependency markers against setup-python so the same check works
+    when pytest itself runs on a different interpreter.
+    """
     root = Path(__file__).resolve().parents[1]
     workflow = (root / '.github/workflows/release.yml').read_text(encoding='utf-8')
     checks = re.search(r'^  checks:\n(.*?)(?=^  \w+:)', workflow, re.MULTILINE | re.DOTALL)
     assert checks is not None
+    python = re.search(r"""python-version:\s*['"]([\d.]+)['"]""", checks.group(1))
+    assert python is not None
     installation = re.search(r'^\s+- run: (python -m pip install .+)$', checks.group(1), re.MULTILINE)
     assert installation is not None
     command = shlex.split(installation.group(1))
     requirements = (root / 'requirements_dev.txt').read_text(encoding='utf-8').splitlines()
-    pin = next(requirement for requirement in requirements if requirement.startswith(dependency + '=='))
+    candidates = (Requirement(line) for line in requirements if line.startswith(dependency + '=='))
+    pin, = (req.name + str(req.specifier) for req in candidates
+            if req.marker is None or req.marker.evaluate({'python_version': python.group(1)}))
     assert pin in command[4:], f'release checks must install {pin} before running all tests'
 
 

@@ -688,10 +688,11 @@ def _fields_target(caller: Optional[FrameType]) -> Tuple[Optional[object], Optio
 
 
 if TYPE_CHECKING:  # pragma: no cover
-    class _ArchiveSignature(Protocol):
+    class _FormattedSignature(Protocol):
         def __call__(self, target: object, /, *, annotation_format: object) -> Signature: ...
 
     class _AnnotationFormats(Protocol):
+        FORWARDREF: object
         STRING: object
 
     class _ForwardReferenceEvaluator(Protocol):
@@ -775,11 +776,49 @@ def _dataclass_fields_caller() -> Optional[FrameType]:
     return None if caller is None else caller.f_back
 
 
+class _DeferredInitializer:  # pragma: no cover (<py314)
+    """Run the adapter but let the caller choose when and how to resolve annotations."""
+    # Let inspect treat this proxy as the original function. getfullargspec
+    # reads its code and defaults directly, ignoring __wrapped__.
+    __class__ = _FUNCTION
+    __wrapped__: '_SnapshotInvocation'
+
+    def __init__(self, init: '_SnapshotInvocation', invoke: '_SnapshotInvocation') -> None:
+        def explicit_signature(method: object) -> bool:
+            return hasattr(method, '__signature__')
+
+        update_wrapper(self, init)
+        self._invoke = invoke
+        self._source = cast(object, unwrap(init, stop=explicit_signature))
+
+    def __copy__(self, _memo: object = None) -> '_DeferredInitializer':
+        return self
+
+    __deepcopy__ = __copy__
+
+    def __reduce__(self) -> Tuple[type, Tuple['_SnapshotInvocation', '_SnapshotInvocation']]:
+        return type(self), (self.__wrapped__, self._invoke)
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(self._source, name))
+
+    def __get__(self, instance: Optional[object], owner: type) -> object:
+        return self if instance is None else MethodType(self, instance)
+
+    def __call__(self, /, *args: object, **kwargs: object) -> object:
+        return self._invoke(*args, **kwargs)
+
+
+def _is_python_function(member: object) -> bool:
+    return type(member) is _FUNCTION or type(member) is _DeferredInitializer
+
+
 def _wrapped_functions(member: object) -> Iterator['_PythonFunction']:
     seen: Set[int] = set()
-    while type(member) is _FUNCTION and id(member) not in seen:
+    while _is_python_function(member) and id(member) not in seen:
         seen.add(id(member))
-        yield cast('_PythonFunction', member)
+        if type(member) is _FUNCTION:
+            yield cast('_PythonFunction', member)
         member = cast(Mapping[str, object], vars(member)).get('__wrapped__')
 
 
@@ -1553,7 +1592,7 @@ def _generated_initializer(initializer: object) -> Optional['_PythonFunction']:
 
 def _needs_docs_adapter(initializer: object) -> bool:
     function = cast('_PartialMethod', initializer).func if type(initializer) is _PARTIAL_METHOD else initializer
-    if type(function) is not _FUNCTION:
+    if not _is_python_function(function):
         return False
     target = cast(object, unwrap(cast('_SnapshotInvocation', function), stop=_has_docs_parameter))
     return (type(target) is _FUNCTION and not _has_docs_parameter(target)
@@ -1576,7 +1615,7 @@ class _ReplayInitializer:
         while type(initializer) is _ReplayInitializer:
             target = initializer._initializer
             initializer = _class_member(parents, '__init__') if target is None else target
-        return initializer if type(initializer) is _FUNCTION else _CLASS_GETATTRIBUTE(owner, '__init__')
+        return initializer if _is_python_function(initializer) else _CLASS_GETATTRIBUTE(owner, '__init__')
 
     def __get__(self, snapshot: Optional['_DocumentedSnapshot'], owner: type) -> object:
         initializer = self._initializer
@@ -1585,7 +1624,7 @@ class _ReplayInitializer:
             declaring_type = cast(type, snapshot) if issubclass(type(snapshot), _TYPE) else owner
             initializer = _class_member(_parents_after(declaring_type, '__init__', self), '__init__')
         bound = _bind_snapshot_attribute(initializer, snapshot, owner)
-        if snapshot is None and issubclass(owner, BenchmarkResult) and type(bound) is _FUNCTION:
+        if snapshot is None and issubclass(owner, BenchmarkResult) and _is_python_function(bound):
             # Parent.__init__(self, ...) must use the same adapter as super().
             bind = self.__get__
 
@@ -1596,6 +1635,8 @@ class _ReplayInitializer:
 
             # getfullargspec does not follow __wrapped__, even for a
             # generated initializer that accepted positional client fields.
+            if type(bound) is _DeferredInitializer:  # pragma: no cover (<py314)
+                return _DeferredInitializer(bound.__wrapped__, cast('_SnapshotInvocation', unbound))
             unbound.__signature__ = signature(cast('_SnapshotInvocation', bound))  # type: ignore[attr-defined]
             return unbound
         if snapshot is None or _PENDING_REPLAYS.get(id(snapshot)) is not snapshot:
@@ -1734,6 +1775,17 @@ def _adapt_archive_method(method: '_SnapshotMethod', snapshot: '_DocumentedSnaps
     return MethodType(_ArchiveMethod.for_receiver(original, receiver, snapshot), receiver)
 
 
+def _deferred_signature(target: object, *, as_strings: bool = False) -> Signature:  # pragma: no cover (<py314)
+    """Allow unresolved types or request only names without evaluating annotations."""
+    from annotationlib import (  # type: ignore[import-not-found]  # noqa: PLC0415
+        Format,
+    )
+
+    formats = cast('_AnnotationFormats', Format)
+    inspect_signature = cast('_FormattedSignature', signature)
+    return inspect_signature(target, annotation_format=formats.STRING if as_strings else formats.FORWARDREF)
+
+
 def _archive_state_key(hook: '_SnapshotInvocation') -> str:
     if type(hook) is _METHOD:
         function = cast(object, unwrap(cast('_SnapshotMethod', hook).__func__))
@@ -1744,12 +1796,7 @@ def _archive_state_key(hook: '_SnapshotInvocation') -> str:
             return ''
     with suppress(TypeError, ValueError):
         if sys.version_info >= (3, 14):  # pragma: no cover (<py314)
-            from annotationlib import (  # type: ignore[import-not-found]  # noqa: PLC0415
-                Format,
-            )
-
-            inspect_signature = cast('_ArchiveSignature', signature)
-            return next(iter(inspect_signature(hook, annotation_format=cast('_AnnotationFormats', Format).STRING).parameters), '')
+            return next(iter(_deferred_signature(hook, as_strings=True).parameters), '')
         return next(iter(signature(hook).parameters), '')  # pragma: no cover (>=py314)
     return ''
 
@@ -1962,17 +2009,7 @@ def _has_normalized_post_init(owner: type, initializer: object) -> bool:
             and cast(object, getattr(_class_member(_class_mro(owner), '__post_init__'), '_benchset_normalized', False)) is True)
 
 
-def _preserve_client_arguments(cls: type) -> None:
-    """Filter a fixed export before a handwritten constructor binds client keywords."""
-    initializer = _class_namespace(cls).get('__init__')
-    if type(initializer) is not _FUNCTION:
-        return
-    code = cast('_PythonFunction', initializer).__code__
-    names = code.co_varnames[max(1, code.co_posonlyargcount):code.co_argcount + code.co_kwonlyargcount]
-    if not any(key in names for key in _MEASUREMENT_FIELDS):
-        return
-    init = cast('_SnapshotInvocation', initializer)
-    original = signature(init)
+def _client_schema(original: Signature) -> Dict[str, 'Union[Field[object], _ClientArgument]']:
     parameters = original.parameters
     schema: Dict[str, Union[Field[object], _ClientArgument]] = {}
     for name in _MEASUREMENT_FIELDS:
@@ -1983,14 +2020,38 @@ def _preserve_client_arguments(cls: type) -> None:
             default = cast(object, parameter.default)
             annotation = cast(object, parameter.annotation)
             schema[name] = _ClientArgument(name, type(default) if annotation is parameter.empty else annotation, default)
+    return schema
+
+
+def _preserve_client_arguments(cls: type) -> None:
+    """Filter a fixed export before a handwritten constructor binds client keywords."""
+    initializer = _class_namespace(cls).get('__init__')
+    if type(initializer) is not _FUNCTION:
+        return
+    code = cast('_PythonFunction', initializer).__code__
+    names = code.co_varnames[max(1, code.co_posonlyargcount):code.co_argcount + code.co_kwonlyargcount]
+    if not any(key in names for key in _MEASUREMENT_FIELDS):
+        return
+    init = cast('_SnapshotInvocation', initializer)
+    # During __init_subclass__ the name used in a self-reference is not bound yet.
+    deferred = sys.version_info >= (3, 14) and cast(object, getattr(init, '__annotate__', None)) is not None
+    original = None if deferred else signature(init)
+    schema = None if original is None else _client_schema(original)
 
     @wraps(init, assigned=_HOOK_ATTRIBUTES)
     def initialize(*args: object, **kwargs: object) -> object:
-        _adapt_result_row(schema, kwargs)
+        nonlocal schema
+        if 'measurement_seconds' in kwargs:
+            if schema is None:  # pragma: no cover (<py314)
+                schema = _client_schema(_deferred_signature(init))
+            _adapt_result_row(schema, kwargs)
         return init(*args, **kwargs)
 
-    initialize.__signature__ = original  # type: ignore[attr-defined]
-    _CLASS_SETATTR(cls, '__init__', initialize)
+    if original is None:  # pragma: no cover (<py314)
+        _CLASS_SETATTR(cls, '__init__', _DeferredInitializer(init, initialize))
+    else:
+        initialize.__signature__ = original  # type: ignore[attr-defined]
+        _CLASS_SETATTR(cls, '__init__', initialize)
 
 
 def _preserve_client_fields(cls: type) -> None:

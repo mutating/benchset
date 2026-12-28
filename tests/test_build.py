@@ -80,13 +80,21 @@ def test_invalid_pin_fails_before_downloading(tmp_path: Path, channel: str) -> N
 def test_bootstrap_uses_private_pinned_environment_and_reuses_cache(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target: str,
 ) -> None:
+    """Prepare Rust once without changing the caller's environment.
+
+    Read the underlying buffer before downloading to verify the status
+    line has been flushed even when a build tool redirects stdout.
+    """
     root, cache = project(tmp_path), tmp_path / 'cache'
     no_cargo(monkeypatch, cache)
+    output = io.BytesIO()
+    monkeypatch.setattr(backend.sys, 'stdout', io.TextIOWrapper(output, encoding='utf-8', newline='\n'))
     before = dict(os.environ)
     calls: List[List[str]] = []
     downloads: List[str] = []
 
     def download(host: str, destination: Path) -> None:
+        assert output.getvalue().decode() == f"Preparing Rust 1.94.1 in {cache / '1.94.1' / target}\n"
         downloads.append(host)
         destination.write_bytes(b'installer')
 

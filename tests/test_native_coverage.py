@@ -16,12 +16,13 @@ from scripts import check_native_coverage as coverage
 
 @pytest.mark.parametrize('defect', ['none', 'missing', 'extra', 'lines', 'regions', 'functions', 'instantiations', 'branches'])
 def test_coverage_gate_rejects_incomplete_inventory_and_every_reported_counter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Reject omitted source files and partial counters, retaining a useful report.
 
     Zero branch counters mean LLVM did not supply that metric; they must not
     disguise an uncovered line, region, function, or generic instantiation.
+    Check the terminal report distinguishes unavailable counters from 100%.
     """
     monkeypatch.setattr(coverage, 'ROOT', tmp_path)
     source = tmp_path / 'production.rs'
@@ -39,6 +40,9 @@ def test_coverage_gate_rejects_incomplete_inventory_and_every_reported_counter(
     document = {'data': [{'files': entries}]}
     if defect == 'none':
         coverage.enforce(document, [source], tmp_path)
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[:-1] == [f'production.rs: {name} 2/2 (100.00%)' for name in summary if name != 'branches']
+        assert lines[-1].startswith('Branch counters are unavailable')
     else:
         with pytest.raises(RuntimeError, match='inventory mismatch' if defect in ('missing', 'extra') else defect):
             coverage.enforce(document, [source], tmp_path)

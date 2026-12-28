@@ -38,13 +38,13 @@ def enforce(document, files, destination):
         for metric in ('lines', 'regions', 'functions', 'instantiations', 'branches'):
             count, covered = summary[metric]['count'], summary[metric]['covered']
             if count:
-                print(f'{name}: {metric} {covered}/{count} ({covered / count:.2%})')
+                sys.stdout.write(f'{name}: {metric} {covered}/{count} ({covered / count:.2%})\n')
                 if count != covered:
                     failures.append(f'{name}: {metric} {count - covered} uncovered')
     (destination / 'summary.json').write_text(json.dumps(summaries, indent=2) + '\n')
     if failures:
         raise RuntimeError('\n'.join(failures))
-    print('Branch counters are unavailable when LLVM reports count=0; line/region coverage is not branch coverage.')
+    sys.stdout.write('Branch counters are unavailable when LLVM reports count=0; line/region coverage is not branch coverage.\n')
 
 
 def export(llvm, executable, profile, files, destination):

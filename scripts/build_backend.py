@@ -91,7 +91,8 @@ def rust_environment(root: Path, target: str) -> Dict[str, str]:
             'rustc.exe' if target.endswith('windows-msvc') else 'rustc'
         )
         if not cargo.is_file() or not compiler.is_file():
-            print('Preparing Rust ' + version + ' in ' + str(location), flush=True)
+            sys.stdout.write(f'Preparing Rust {version} in {location}\n')
+            sys.stdout.flush()
             with tempfile.TemporaryDirectory(prefix='installer-', dir=location) as temporary:
                 installer = Path(temporary) / ('rustup-init.exe' if executable.endswith('.exe') else 'rustup-init')
                 download_installer(target, installer)
