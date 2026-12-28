@@ -1,15 +1,15 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::{
-    run, Benchmark, BenchmarkResult, Cancellation, Options, Progress, ReferenceRun, Status,
-    DEFAULT_MEASUREMENT_SECONDS, DEFAULT_WARMUP_SECONDS, PI_MEMORY_REFERENCE_RUN,
-    PI_REFERENCE_MACHINE, PI_REFERENCE_RUN,
+    run, AutoOptions, AutoTarget, Benchmark, BenchmarkResult, Cancellation, Measurement, Options,
+    Progress, ReferenceRun, Status, DEFAULT_MEASUREMENT_SECONDS, DEFAULT_WARMUP_SECONDS,
+    PI_MEMORY_REFERENCE_RUN, PI_REFERENCE_MACHINE, PI_REFERENCE_RUN,
 };
 use std::ffi::{c_char, c_void, CString};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, AssertUnwindSafe, UnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 const ABI_VERSION: u32 = 1;
@@ -267,16 +267,35 @@ pub struct CSample {
     pub iterations_per_second: f64,
 }
 
-struct Stored {
+pub struct Stored {
     result: BenchmarkResult,
+    measurement: CMeasurement,
     reason: CString,
     workload: Option<Benchmark>,
 }
 
-pub struct Handle {
+pub struct RunHandle<T> {
+    target: Option<AutoTarget>,
     cancellation: Cancellation,
     used: AtomicBool,
-    result: Mutex<Option<Stored>>,
+    result: Mutex<Option<T>>,
+}
+
+pub type Handle = RunHandle<Stored>;
+
+impl<T> RunHandle<T> {
+    fn lock_result(&self) -> MutexGuard<'_, Option<T>> {
+        self.result.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn new(target: Option<AutoTarget>, cancellation: Cancellation) -> Self {
+        Self {
+            target,
+            cancellation,
+            used: AtomicBool::new(false),
+            result: Mutex::new(None),
+        }
+    }
 }
 
 pub type Callback = Option<unsafe extern "C" fn(*const CProgress, *mut c_void)>;
@@ -310,6 +329,11 @@ pub unsafe extern "C" fn benchset_copy_double(
 
 #[no_mangle]
 pub unsafe extern "C" fn benchset_default_config(out: *mut Config) -> i32 {
+    unsafe { default_config(out, DEFAULT_WARMUP_SECONDS, DEFAULT_MEASUREMENT_SECONDS) }
+}
+
+// Call a private helper so an ELF host cannot interpose its own default_config.
+unsafe fn default_config(out: *mut Config, warmup_seconds: f64, measurement_seconds: f64) -> i32 {
     if out.is_null() {
         return 0;
     }
@@ -318,24 +342,39 @@ pub unsafe extern "C" fn benchset_default_config(out: *mut Config) -> i32 {
         struct_size: std::mem::size_of::<Config>() as u32,
         benchmark: 1,
         reserved: 0,
-        warmup_seconds: DEFAULT_WARMUP_SECONDS,
-        measurement_seconds: DEFAULT_MEASUREMENT_SECONDS,
+        warmup_seconds,
+        measurement_seconds,
     };
     unsafe { out.write(config) };
     1
 }
 
 #[no_mangle]
-pub extern "C" fn benchset_create() -> *mut Handle {
-    create_handle(&mut || Handle {
-        cancellation: Cancellation::default(),
-        used: AtomicBool::new(false),
-        result: Mutex::new(None),
-    })
+pub extern "C" fn benchset_default_auto_target() -> AutoTarget {
+    AutoTarget::default()
 }
 
-fn create_handle(factory: &mut dyn FnMut() -> Handle) -> *mut Handle {
-    catch_unwind(AssertUnwindSafe(|| Box::into_raw(Box::new(factory())))).unwrap_or(ptr::null_mut())
+#[no_mangle]
+pub unsafe extern "C" fn benchset_default_auto_config(out: *mut Config) -> i32 {
+    unsafe { default_config(out, 0.0, crate::DEFAULT_AUTO_MAX_SECONDS) }
+}
+
+#[no_mangle]
+pub extern "C" fn benchset_create() -> *mut Handle {
+    new_handle(None)
+}
+
+#[no_mangle]
+pub extern "C" fn benchset_create_auto(target: AutoTarget) -> *mut Handle {
+    new_handle(Some(target))
+}
+
+fn new_handle<T>(target: Option<AutoTarget>) -> *mut RunHandle<T> {
+    create_handle(|| RunHandle::new(target, Cancellation::default()))
+}
+
+fn create_handle<T>(factory: impl FnOnce() -> T + UnwindSafe) -> *mut T {
+    catch_unwind(|| Box::into_raw(Box::new(factory()))).unwrap_or(ptr::null_mut())
 }
 
 /// The caller must keep the handle, callback and user data alive until run returns.
@@ -421,7 +460,11 @@ fn execute(
         return Status::Failed as u32;
     }
     let mut benchmark = Benchmark::SingleCore;
-    let mut options = Options::default();
+    let mut options = if handle.target.is_some() {
+        AutoOptions::default().windows()
+    } else {
+        Options::default()
+    };
     let mut requested = None;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let config = snapshot()?;
@@ -431,22 +474,59 @@ fn execute(
         if config.reserved != 0 {
             return Err("reserved config field must be zero");
         }
-        let durations =
-            (self::config::duration_error(config.warmup_seconds, config.measurement_seconds) == 0)
-                .then(|| {
-                    (
-                        Duration::try_from_secs_f64(config.warmup_seconds),
-                        Duration::try_from_secs_f64(config.measurement_seconds),
-                    )
-                });
-        options = match durations {
-            Some((Ok(warmup), Ok(measurement))) => Options {
-                warmup,
-                measurement,
-            },
-            _ => return Err("durations must be finite: warmup >= 0, measurement > 0"),
+        let unlimited = handle.target.is_some() && crate::zero(config.measurement_seconds);
+        // Subnormals round to zero nanoseconds. Avoid even comparing
+        // them as floats under a caller's flush-to-zero environment.
+        let duration = |seconds: f64| {
+            if seconds.to_bits() < f64::MIN_POSITIVE.to_bits() {
+                Ok(Duration::ZERO)
+            } else {
+                Duration::try_from_secs_f64(seconds)
+            }
         };
-        Ok(runner(benchmark, options, &handle.cancellation, notify))
+        let durations = (crate::nonnegative(config.warmup_seconds)
+            && (unlimited || crate::positive(config.measurement_seconds)))
+        .then(|| {
+            (
+                duration(config.warmup_seconds),
+                duration(config.measurement_seconds),
+            )
+        });
+        let parsed =
+            match durations {
+                Some((Ok(warmup), Ok(measurement))) => Options {
+                    warmup,
+                    measurement,
+                },
+                _ if handle.target.is_some() => return Err(
+                    "durations must be finite: warmup >= 0, measurement >= 0 (0 means unlimited)",
+                ),
+                _ => return Err("durations must be finite: warmup >= 0, measurement > 0"),
+            };
+        // On failure we already have the original doubles in requested.
+        // Converting a fractional Duration back to f64 may raise FE_INEXACT.
+        if let Some(target) = handle.target {
+            if !unlimited && parsed.measurement.is_zero() {
+                return Err("measurement duration must be positive");
+            }
+            if let Some(reason) = target.validation_error() {
+                return Err(reason);
+            }
+        }
+        options = parsed;
+        Ok(match handle.target {
+            Some(target) => crate::auto::automatic(
+                benchmark,
+                AutoOptions {
+                    warmup: options.warmup,
+                    max_measurement: (!unlimited).then_some(options.measurement),
+                    target,
+                },
+                &handle.cancellation,
+                notify,
+            ),
+            None => runner(benchmark, options, &handle.cancellation, notify),
+        })
     }));
     let mut result = outcome
         .unwrap_or(Err("native benchmark panicked"))
@@ -457,7 +537,9 @@ fn execute(
     }
     let status = result.status as u32;
     let reason = CString::new(result.reason.replace('\0', " ")).expect("NUL bytes were replaced");
-    *handle.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stored {
+    *handle.lock_result() = Some(Stored {
+        // Getters may run on another thread with different FP traps or rounding.
+        measurement: measurement_view(&result, handle.target),
         result,
         reason,
         workload,
@@ -478,7 +560,7 @@ pub unsafe extern "C" fn benchset_result(handle: *const Handle, out: *mut CResul
         return 0;
     }
     let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = handle.lock_result();
     let result = match &*stored {
         Some(stored) => legacy_result(&stored.result),
         None => return 0,
@@ -516,7 +598,7 @@ pub unsafe extern "C" fn benchset_result_v2(
         return 0;
     }
     let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = handle.lock_result();
     let result = match &*stored {
         Some(stored) => extended_result(&stored.result),
         None => return 0,
@@ -539,7 +621,7 @@ pub unsafe extern "C" fn benchset_result_v3(
     out: *mut CResultV3,
     size: u32,
 ) -> i32 {
-    unsafe { copy_result_view(handle, out, size, |stored| linked_result(&stored.result)) }
+    unsafe { copy_result_view(handle, out, size, |s| Some(linked_result(&s.result))) }
 }
 
 #[no_mangle]
@@ -549,26 +631,55 @@ pub unsafe extern "C" fn benchset_result_v4(
     size: u32,
 ) -> i32 {
     unsafe {
-        copy_result_view(handle, out, size, |stored| {
-            documented_result(linked_result(&stored.result), stored.workload)
+        copy_result_view(handle, out, size, |s| {
+            Some(documented_result(linked_result(&s.result), s.workload))
         })
     }
 }
 
-unsafe fn copy_result_view<T>(
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CMeasurement {
+    pub mode: u32,
+    pub target_met: u32,
+    pub measurement_seconds: f64,
+    pub max_deviation_percent: f64,
+    pub confidence_percent: f64,
+}
+
+fn measurement_view(result: &BenchmarkResult, target: Option<AutoTarget>) -> CMeasurement {
+    let measurement = Measurement::for_result(result, target);
+    CMeasurement {
+        mode: u32::from(target.is_some()),
+        target_met: u32::from(measurement.target_met.unwrap_or(false)),
+        measurement_seconds: result.measurement_seconds,
+        max_deviation_percent: measurement.max_deviation_percent.unwrap_or(0.0),
+        confidence_percent: measurement.confidence_percent.unwrap_or(0.0),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn benchset_measurement(
     handle: *const Handle,
+    out: *mut CMeasurement,
+    size: u32,
+) -> i32 {
+    unsafe { copy_result_view(handle, out, size, |s| Some(s.measurement)) }
+}
+
+unsafe fn copy_result_view<S, T>(
+    handle: *const RunHandle<S>,
     out: *mut T,
     size: u32,
-    view: impl FnOnce(&Stored) -> T,
+    view: impl FnOnce(&S) -> Option<T>,
 ) -> i32 {
     if handle.is_null() || out.is_null() || size as usize != std::mem::size_of::<T>() {
         return 0;
     }
     let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
-    let result = match &*stored {
-        Some(stored) => view(stored),
-        None => return 0,
+    let stored = handle.lock_result();
+    let Some(result) = stored.as_ref().and_then(view) else {
+        return 0;
     };
     unsafe { out.write(result) };
     1
@@ -593,31 +704,35 @@ fn linked_result(result: &BenchmarkResult) -> CResultV3 {
     }
 }
 
+fn entry_at<T>(entries: &[T], index: u64) -> Option<&T> {
+    usize::try_from(index).ok().and_then(|i| entries.get(i))
+}
+
+unsafe fn copy_sample<S>(
+    handle: *const RunHandle<S>,
+    index: u64,
+    out: *mut CSample,
+    result: impl FnOnce(&S) -> Option<&BenchmarkResult>,
+) -> i32 {
+    let view = |stored: &S| {
+        let sample = entry_at(&result(stored)?.samples, index)?;
+        Some(CSample {
+            elapsed_seconds: sample.elapsed_seconds,
+            duration_seconds: sample.duration_seconds,
+            iterations: sample.iterations,
+            iterations_per_second: sample.iterations_per_second,
+        })
+    };
+    unsafe { copy_result_view(handle, out, std::mem::size_of::<CSample>() as u32, view) }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn benchset_sample(
     handle: *const Handle,
     index: u64,
     out: *mut CSample,
 ) -> i32 {
-    if handle.is_null() || out.is_null() {
-        return 0;
-    }
-    let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(sample) = stored
-        .as_ref()
-        .and_then(|stored| stored.result.samples.get(index as usize))
-    else {
-        return 0;
-    };
-    let value = CSample {
-        elapsed_seconds: sample.elapsed_seconds,
-        duration_seconds: sample.duration_seconds,
-        iterations: sample.iterations,
-        iterations_per_second: sample.iterations_per_second,
-    };
-    unsafe { out.write(value) };
-    1
+    unsafe { copy_sample(handle, index, out, |stored| Some(&stored.result)) }
 }
 
 #[no_mangle]
@@ -626,7 +741,7 @@ pub unsafe extern "C" fn benchset_reason(handle: *const Handle) -> *const c_char
         return ptr::null();
     }
     let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = handle.lock_result();
     match &*stored {
         Some(stored) => stored.reason.as_ptr(),
         None => ptr::null(),

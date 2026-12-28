@@ -18,12 +18,23 @@ extern "C" {
 #define BENCHSET_PHASE_COMPLETED 3u
 #define BENCHSET_PHASE_CANCELLED 4u
 #define BENCHSET_PHASE_FAILED 5u
+#define BENCHSET_MODE_FIXED 0u
+#define BENCHSET_MODE_AUTO 1u
 
 typedef struct BenchsetHandle BenchsetHandle;
 typedef struct {
     uint32_t abi_version, struct_size, benchmark, reserved;
     double warmup_seconds, measurement_seconds;
 } BenchsetConfig;
+typedef struct {
+    double max_deviation_percent, confidence_percent;
+} BenchsetAutoTarget;
+typedef struct {
+    uint32_t mode; /* BENCHSET_MODE_FIXED or BENCHSET_MODE_AUTO. */
+    uint32_t target_met; /* Meaningful for completed auto measurements only. */
+    double measurement_seconds; /* Fixed duration or auto limit (0 = unlimited). */
+    double max_deviation_percent, confidence_percent; /* Present only in auto. */
+} BenchsetMeasurement;
 typedef struct {
     uint32_t phase, workers;
     double fraction, phase_elapsed_seconds, phase_duration_seconds;
@@ -91,6 +102,12 @@ const char *benchset_version(void);
 typedef double (*BenchsetDoubleReader)(void *);
 int32_t benchset_copy_double(BenchsetDoubleReader, void *user, double *out);
 int32_t benchset_default_config(BenchsetConfig *out);
+/* Auto handles use the same run functions. The auto defaults are zero warmup
+ * and a 120 s cap. Zero measurement_seconds disables the cap for auto only. */
+int32_t benchset_default_auto_config(BenchsetConfig *out);
+BenchsetAutoTarget benchset_default_auto_target(void);
+/* Both percentages are strictly between 0 and 100. Codes: 0 valid, 4 deviation, 5 confidence. */
+uint32_t benchset_auto_error(BenchsetAutoTarget);
 /* UTF-8 byte length, including any embedded NUL. Unknown names return 0. */
 uint32_t benchset_benchmark_id(const uint8_t *name, uint64_t size);
 /* Library-lifetime UTF-8 score unit. Unknown IDs return NULL. */
@@ -116,6 +133,7 @@ uint32_t benchset_validation_error(uint32_t benchmark, double warmup, double mea
 /* Immutable library-lifetime message; nonzero cli selects CLI option names. */
 const char *benchset_validation_message(uint32_t error, uint32_t cli);
 BenchsetHandle *benchset_create(void);
+BenchsetHandle *benchset_create_auto(BenchsetAutoTarget);
 /* A handle is single-use. Only one run per loaded library may be active.
  * Callbacks run on the calling thread. They must return promptly and must not
  * unwind/throw across C. The progress pointer is valid only during the callback.
@@ -140,6 +158,8 @@ int32_t benchset_result_v3(const BenchsetHandle *, BenchsetResultV3 *out, uint32
 /* V4 adds the library-lifetime docs pointer. It is NULL when the library
  * cannot identify the workload. The getter uses the same exact-size checks. */
 int32_t benchset_result_v4(const BenchsetHandle *, BenchsetResultV4 *out, uint32_t out_size);
+/* Additional result fields, available for all statuses. Same exact-size checks as V4. */
+int32_t benchset_measurement(const BenchsetHandle *, BenchsetMeasurement *out, uint32_t out_size);
 /* Global calibration: no handle or benchmark run required. All strings are
  * borrowed, immutable UTF-8, valid for the lifetime of the loaded library.
  * New getters return 1 on success, 0 for NULL/wrong exact size/unavailable
@@ -212,6 +232,7 @@ typedef struct {
 } BenchsetSuiteProgress;
 typedef void (*BenchsetSuiteProgressCallback)(const BenchsetSuiteProgress *, void *);
 BenchsetSuiteHandle *benchset_suite_create(void);
+BenchsetSuiteHandle *benchset_suite_create_auto(BenchsetAutoTarget);
 /* Single-use handle; config.benchmark is ignored. Runs single_core then
  * multi_core, stopping after failure/cancellation. Same callback and lifetime
  * rules as benchset_run. Returns the final individual result's status. */
@@ -235,6 +256,7 @@ void benchset_suite_cancel(BenchsetSuiteHandle *);
 int32_t benchset_suite_result(const BenchsetSuiteHandle *, BenchsetSuiteResult *, uint32_t out_size);
 int32_t benchset_suite_result_v2(const BenchsetSuiteHandle *, BenchsetSuiteResultV2 *, uint32_t out_size);
 int32_t benchset_suite_result_at(const BenchsetSuiteHandle *, uint64_t index, BenchsetResultV3 *, uint32_t out_size);
+int32_t benchset_suite_measurement_at(const BenchsetSuiteHandle *, uint64_t index, BenchsetMeasurement *, uint32_t out_size);
 int32_t benchset_suite_sample(const BenchsetSuiteHandle *, uint64_t result_index, uint64_t sample_index, BenchsetSample *);
 /* Borrowed until suite_free; calibration pointers keep their global lifetime. */
 const char *benchset_suite_reason(const BenchsetSuiteHandle *, uint64_t index);

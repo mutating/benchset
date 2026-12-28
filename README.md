@@ -43,10 +43,13 @@ benchset --bench single_core
 benchset --bench multi_core --warmup 120 --duration 60
 benchset --bench memory_bandwidth
 benchset --bench memory_latency
+benchset --bench single_core --duration auto
 python -m benchset --warmup 0 --duration 1
 ```
 
-The last command is a smoke test, not a sustained performance measurement.
+The last command is a smoke test. For a quick estimate that adapts to the
+observed spread, see [Automatic measurement duration](#automatic-measurement-duration).
+
 Supported wheels include the native library: Rust is not required at runtime
 or to install a wheel. `pip install .` and source distributions build the Rust
 core automatically. If Cargo is not on PATH, the build downloads the pinned Rust
@@ -61,8 +64,11 @@ these build tools.
 | CLI option | Default | Meaning |
 |---|---:|---|
 | `--bench` | all | `all` runs the CPU suite in order. Any of the four benchmarks can be selected by name. |
-| `--warmup` | 120 | Seconds of continuous workload excluded from the score; zero is allowed |
-| `--duration` | 60 | Seconds of measurement after warmup; must be positive |
+| `--warmup` | 120 fixed, 0 auto | Seconds excluded from the score. Zero is allowed. |
+| `--duration` | 60 | Positive measurement time in seconds or [`auto`](#automatic-measurement-duration) |
+| `--max-duration` | 120 | Auto only. Positive limit in seconds or `none` for no deadline |
+| `--max-deviation-percent` | 5 | Auto only. Target relative error in percent |
+| `--confidence-percent` | 95 | Auto only. Confidence level in percent |
 | `-h`, `--help` | | Show options, defaults, examples and Pi equivalent interpretation |
 | `--version` | | Show the library/benchmark version |
 
@@ -162,6 +168,9 @@ summary. Progress fractions belong to the benchmark currently running and
 restart for the next benchmark.
 
 ## Python API
+
+Pass [`measurement_seconds='auto'`](#automatic-measurement-duration) to let
+`run`, `run_all` or `BenchmarkRunner.run` stop once the score is precise enough.
 
 Python 3.8–3.15, including free-threaded CPython, is supported. The wrapper uses
 standard-library `ctypes` and loads the version-matched bundled native library.
@@ -360,9 +369,309 @@ Memory bandwidth divides measured GB/s by the Pi's GB/s. Memory latency
 divides the Pi's ns/access by the measured ns/access. A Pi equivalent above
 1.0 therefore indicates faster performance in either test.
 
+## Automatic measurement duration
+
+Use `auto` to let the benchmark decide how long to run. After any warmup,
+it takes one sample about every second. Every five samples it checks
+whether the average over **all samples so far** is precise enough to stop.
+A steady workload can finish in about **five seconds**. More variable rates
+usually need more time.
+
+By default, `auto` starts **without warmup** and aims for **at most 5% relative
+error at 95% confidence**. It stops when the estimate meets that target or
+when the **120-second measurement limit** expires. Each of the four benchmarks
+supports `auto`. The CPU suite starts a fresh measurement and time limit for
+each benchmark.
+
+```sh
+benchset --bench single_core --duration auto
+```
+
+```python
+from benchset import run
+
+result = run('single_core', measurement_seconds='auto')
+if result.success:
+    print(result.score, result.unit, f'in {result.elapsed_seconds:.2f} seconds')
+    if result.target_met is False:
+        print('Time limit reached before the requested precision could be confirmed.')
+else:
+    print(result.status, result.reason)
+```
+
+Omitting the duration keeps the existing fixed defaults of 120 seconds of
+warmup and 60 seconds of measurement. Pass a numeric duration to measure
+for a specific time, for example `measurement_seconds=30` or `--duration 30`.
+
+### What 5% at 95% confidence means
+
+The **5%** sets the tolerance for error in the estimated average. Consider
+two CPU runs at the first check. Each has five one-second samples and an
+average of 100 iterations/s.
+
+| Samples in iterations/s | Estimated relative error bound | Decision at the default settings |
+|---|---:|---|
+| 98, 99, 100, 101, 102 | 3.37% | Stop and report the score |
+| 96, 98, 100, 102, 104 | 6.98% | Keep measuring and check again after five more samples |
+
+The wider spread in the second run leaves more uncertainty about the average.
+The next check uses all ten samples, including the first five.
+
+At each check, benchset estimates a range of plausible values for the true
+average rate. **95% confidence** describes how often these ranges cover the
+true average. Under the [model assumptions](#how-the-stopping-rule-works),
+we expect at least 95% of repeated runs under the same conditions to cover
+the true average at every check. This includes runs that reach the time
+limit. Individual seconds can differ from the average by more than 5%.
+
+**Keep the background load similar when comparing runs.** A CPU benchmark
+can run steadily while a compiler is using several cores, then run steadily
+at a higher rate after the build finishes. Both runs can report
+`target_met=True` even if their scores differ by more than 5%. Each check
+uses only the samples from the current run. When comparing `auto` with a
+fixed-duration run, keep the warmup and power settings the same, too.
+
+A short run can finish before a device heats up.
+For sustained performance comparisons, set a warmup or use a fixed duration
+long enough to expose thermal changes.
+
+### Reading an automatic result
+
+**Check both `success` and `target_met`.** A successful run gives you a
+score. The separate `target_met` field tells you how to interpret it.
+
+| Python `target_met` | Meaning |
+|---|---|
+| `True` | The score met the target, either at an early check or at the deadline. |
+| `False` | The run completed with a score, but the final check could not establish the requested precision. |
+| `None` | The run used a fixed duration, failed or was cancelled. |
+
+**Use `elapsed_seconds` for actual measurement time.** For example, a result
+with `mode='auto'`, `measurement_seconds=120` and `elapsed_seconds=5.04`
+used 5.04 seconds of a 120-second budget. A stored limit of `0.0` means
+no deadline. The two percentage fields store the requested targets even if
+the attempt fails or is cancelled. For fixed runs, `mode` and
+`measurement_seconds` both hold the requested duration and both percentages
+are `None`.
+
+The CLI prints `Target met` and `Actual measurement seconds`. A completed run
+with `target_met=False` still exits successfully and retains its Pi equivalent.
+The CPU suite continues and aggregates completed scores as usual. Confidence
+applies to each benchmark separately, so check each item in `suite.results`.
+
+`variation_percent` and `unstable` describe the spread of individual rates.
+A variable workload can have a precise average after enough observations.
+The numeric error bound in the example is [calculated internally](#how-the-stopping-rule-works).
+The result stores the requested percentages and the `target_met` verdict.
+
+### Adjusting precision and time
+
+`run`, `BenchmarkRunner.run` and `run_all` accept the same measurement options.
+
+| Python argument | CLI option | Default in `auto` | Effect |
+|---|---|---:|---|
+| `max_deviation_percent` | `--max-deviation-percent` | 5 | Lower values require a more precise estimate. |
+| `confidence_percent` | `--confidence-percent` | 95 | Higher values require stronger evidence for the same precision. |
+| `max_measurement_seconds` | `--max-duration` | 120 | Limits measurement time per benchmark. |
+| `warmup_seconds` | `--warmup` | 0 | Runs the workload before collecting samples. |
+
+Enter both percentages strictly between 0 and 100. Use `95` for 95%.
+Tightening either target usually takes longer. These examples request 2%
+at 99% confidence with a 10-second warmup and up to 45 seconds of measurement.
+
+```python
+from benchset import run
+
+latency = run('memory_latency', measurement_seconds='auto', warmup_seconds=10,
+              max_deviation_percent=2, confidence_percent=99,
+              max_measurement_seconds=45)
+```
+
+```sh
+benchset --bench memory_latency --duration auto --warmup 10 --max-duration 45 \
+  --max-deviation-percent 2 --confidence-percent 99
+```
+
+A time limit must be finite and positive. It excludes initialization and
+warmup. Finishing work already in progress can take the measured time slightly
+past the limit. A limit below five seconds usually leaves too few samples to
+establish precision.
+
+To remove the limit, pass `max_measurement_seconds=None` in Python or
+`--max-duration none` in the CLI. Both interfaces reject a numeric limit
+of zero. For the CPU suite, use
+`benchset.run_all(measurement_seconds='auto', max_measurement_seconds=None)`
+or `benchset --duration auto --max-duration none`.
+**An unlimited run can continue indefinitely.** Sample history grows by about
+one entry per second. Use Ctrl+C in the CLI or call `runner.cancel()` for a
+run started with [`BenchmarkRunner`](#python-api).
+
+With a limit, progress tracks the fraction of the time budget used, including
+warmup. It can jump to 1 on early completion. Without a limit, the fraction
+stays at 0 until completion and the measurement phase reports
+`phase_duration_seconds=0`. Use `phase_elapsed_seconds` to display elapsed time.
+
+### How the stopping rule works
+
+1. **Measure the running workload.** After any warmup, Rust collects consecutive
+   intervals of roughly one second. For interval `i`, let `d_i` be the actual
+   duration and `x_i` its completed iterations per second across all workers.
+   There is one continuous run. Workers and individual iterations do not count
+   as independent samples.
+2. **Estimate the mean and spread.** The overall rate is `r = sum(iterations) /
+   sum(d_i)`. Its time-weighted variance is `V = sum(d_i * (x_i - r)^2) /
+   sum(d_i)`. Rust updates these quantities incrementally using the weighted
+   Welford recurrence. For `n` samples the estimated standard error of the mean
+   is `sqrt(V / (n - 1))`. This uses an
+   [inverse-variance weighting model](https://online.stat.psu.edu/stat501/Lesson13)
+   in which interval-rate variance decreases in proportion to `1 / d_i`.
+3. **Account for repeated checks.** Rust checks for precision after 5, 10, 15, …
+   full samples, provided some work has finished. Reusing a 95% interval at
+   every check would give many chances to stop on a lucky sample. Instead,
+   the checks share a total error probability of
+   `alpha = 1 - confidence_percent / 100`. Check `k`, starting at 1, uses
+   `a = alpha / (k * (k + 1))`. These allocations sum to `alpha` even without
+   a deadline. The [Bonferroni inequality](https://www.itl.nist.gov/div898/handbook/prc/section4/prc473.htm)
+   accounts for the checks even though they share observations.
+4. **Bound the relative error.** With `df = n - 1`, the rate interval is
+   `[r - h, r + h]`, where `h = sqrt(V * (a^(-2 / df) - 1))`. This uses a
+   conservative two-sided Student t bound. For a positive lower endpoint,
+   the largest relative error in that interval is `h / (r - h)`. To keep
+   this error within the requested tolerance, Rust stops when
+   `h / r <= e / (1 + e)`, with `e = max_deviation_percent / 100`.
+   This rule also covers the reciprocal conversion from rate to memory latency.
+5. **Close the measurement window.** When a check passes, Rust records the
+   elapsed time and work from that same observation. Workers finish any
+   in-flight batches outside the accepted window. If the deadline comes first,
+   Rust includes the final work, merges a subsecond tail into the preceding
+   interval when one exists and tests the final score with a separate allocation,
+   `k = floor(n / 5) + 1`. Fewer than five samples cannot establish precision.
+
+For the five one-second samples at 98, 99, 100, 101 and 102 iterations/s,
+`r = 100` and `V = 2`. At 95% confidence the first check uses
+`a = 0.05 / (1 * 2) = 0.025`, giving
+`h ≈ 3.26`. The interval spans roughly 96.74 to 103.26 iterations/s.
+The relative error bound `h / (r - h) ≈ 3.37%` meets a 5% target.
+A 2% target needs more data. In the second row, `V = 8` doubles the
+interval width and raises the error bound to about 6.98%.
+
+The bound follows from the [Student t representation](https://online.stat.psu.edu/stat414/Lesson26)
+`T = Z / sqrt(U / df)` with independent standard normal `Z` and chi-square
+`U` with `df` degrees of freedom. Applying the two-sided normal tail bound
+`P(|Z| >= x) <= exp(-x² / 2)` for `x >= 0` and averaging over `U` gives
+`P(|T| >= t) <= (1 + t² / df)^(-df / 2)`. Solving for the critical value
+at error probability `a` and multiplying by the standard error gives `h`.
+
+**Model assumptions.** The bound assumes independent, normally distributed
+interval rates with a stable mean, variance proportional to `1 / d_i` and
+interval durations independent of the noise. On real devices the confidence
+level is approximate. Thermal throttling, turbo boost and background activity
+can make adjacent intervals move together. Keeping only runs that finish
+early can also select unusually quiet periods.
+
+### Rust and C
+
+In Rust, `run_auto` and `run_all_auto` accept `AutoOptions`. Use
+`max_measurement: None` for an unlimited measurement or `Some(Duration)`
+for a positive limit. Each `AutoResult` exposes the usual fields through
+`result` and the policy through `measurement`. Use `Measurement::from(&run)`
+with either an `AutoResult` or a fixed `BenchmarkResult`. Existing fixed-result
+struct literals and client trait methods keep working.
+
+```rust
+use benchset::{run_auto, AutoOptions, AutoTarget, Benchmark, Cancellation};
+
+let options = AutoOptions {
+    target: AutoTarget { max_deviation_percent: 3.0, confidence_percent: 95.0 },
+    ..AutoOptions::default()
+};
+let run = run_auto(Benchmark::MemoryBandwidth, options, &Cancellation::default(), |_| {});
+println!("{} s, target met {:?}", run.result.elapsed_seconds, run.measurement.target_met);
+```
+
+In C, initialize a `BenchsetConfig` with `benchset_default_auto_config` and
+pass `benchset_default_auto_target()` or a custom `BenchsetAutoTarget` to
+`benchset_create_auto` or `benchset_suite_create_auto`. Use the existing run,
+cancellation and result functions. Only auto handles accept
+`config.measurement_seconds = 0` to disable the deadline.
+
+```c
+BenchsetConfig config;
+if (!benchset_default_auto_config(&config)) return 1;
+BenchsetAutoTarget target = benchset_default_auto_target();
+BenchsetHandle *handle = benchset_create_auto(target);
+if (!handle) return 1;
+benchset_run(handle, &config, NULL, NULL);
+BenchsetResult result;
+BenchsetMeasurement measurement;
+if (benchset_result(handle, &result) && result.status == BENCHSET_COMPLETED &&
+    benchset_measurement(handle, &measurement, sizeof(measurement))) {
+    printf("%g s, target met %u\n", result.elapsed_seconds, measurement.target_met);
+}
+benchset_free(handle);
+```
+
+`benchset_measurement` and `benchset_suite_measurement_at` read the additional
+fields for either mode. Check `mode == BENCHSET_MODE_AUTO` before reading the
+percentages and also check `status == BENCHSET_COMPLETED` before using
+`target_met`. Fixed handles report `BENCHSET_MODE_FIXED` and the requested
+`measurement_seconds`. Existing C structures keep their sizes and layouts.
+
+### Python wrappers and saved results
+
+Python wrappers can forward the caller's arguments directly. To fill in
+defaults before serialization, use `inspect.signature(run).bind(...)` and
+call `apply_defaults()` on the bound arguments. This resolves the warmup to
+zero for `auto` and 120 seconds for fixed runs. Copying the raw signature
+default as the number `120` into JSON requests an explicit 120-second warmup
+in either mode.
+
+Python includes the new fields in `dataclasses.asdict(result)` and pickles.
+On all supported Python versions, `dataclasses.replace(result, reason='saved')`
+preserves the automatic measurement settings and `target_met`. You can override
+individual fields by keyword. Fixed mode always takes its numeric value from
+`measurement_seconds`. To switch an automatic snapshot to a 30-second fixed
+duration, use `replace(result, mode=30, measurement_seconds=30)`. Editing a
+snapshot does not rerun the test or recalculate the precision verdict.
+
+Python 3.8 and 3.9 also support switching fixed results to `auto` through
+`replace(result, mode='auto')`, including dataclass subclasses with generated
+constructors. Existing positional arguments retain their order.
+
+For compatibility, Python subclasses retain their existing comparison,
+ordering and hashing rules. The four inherited measurement fields do not
+change their dictionary keys. Fields declared by the subclass itself still
+follow its own dataclass settings. A plain `BenchmarkResult` compares the
+measurement settings as well as the recorded values.
+
+Existing subclasses can use `mode` for their own string or enum. The static
+type of `BenchmarkResult.mode` allows these labels. For a result returned by
+`run`, use the numeric duration unless the mode is explicitly automatic.
+
+```python
+from benchset import BenchmarkResult, MeasurementMode
+
+def replay_duration(record: BenchmarkResult) -> MeasurementMode:
+    return 'auto' if record.mode == 'auto' else record.measurement_seconds
+```
+
+When copying a fixed result into a subclass with a field of the same name,
+the constructor recognizes the column order of `vars`, `asdict` and their
+filtered exports. It leaves redundant measurement values out so the
+client's defaults apply. Sorting JSON keys can make an exported measurement
+indistinguishable from a client record. In that case the constructor keeps
+explicit client values, including `null` for optional fields. A duration in
+a string label or a missing verdict in a required boolean field still
+uses the client's default. The CLI shows a dash for an automatic statistic
+whose field belongs to the subclass.
+
+One mypy limitation affects dataclass subclasses with a property named
+`mode`. The property still works at runtime, but mypy rejects a property
+overriding an inherited dataclass field. The diagnostic code is `misc`.
+
 ## Timing and result interpretation
 
-The default is 120 seconds of continuous warmup followed by 60 seconds of
+The fixed-duration default is 120 seconds of continuous warmup followed by 60 seconds of
 measurement. Both durations are configurable in Rust, C, Python and the CLI.
 This is a starting point for sustained measurements; it cannot guarantee
 thermal equilibrium on every device. Stable turbo operation is part of the
@@ -382,11 +691,13 @@ is included and used as the denominator. Worker setup and teardown are excluded.
 Cancellation is checked between batches; completion waits for active workers.
 
 For memory benchmarks, the measurement window starts after all workers finish
-their warmup batches. The elapsed time extends to the later of the measurement
-deadline and the last measured batch's completion. A cancellation before the
-deadline uses the first cancellation request as the end of the window and
-includes any measured batches still in flight. Progress and sampling share
-a timestamp for the counter snapshot. The coordinator skips a snapshot if
+their warmup batches. At a deadline or cancellation the elapsed time includes
+the completion of measured batches still in flight. An early precision stop
+fixes the window at the accepted observation for both memory and CPU tests.
+For memory tests and automatic CPU tests, the coordinator reads counters
+between two clock readings and uses their midpoint.
+Progress and sampling share a timestamp for the counter snapshot.
+The coordinator skips a snapshot if
 it takes longer than the 10 ms polling interval or crosses the phase deadline.
 A final interval shorter than one second is merged into the preceding interval
 when one exists, so a single batch does not dominate the stability estimate.
@@ -402,9 +713,12 @@ The Python result contains:
 | `pi_equivalent` | Double-precision throughput ratio to the Pi, or Pi latency divided by measured latency |
 | `reference_machine`, `reference_run` | Calibration machine and series, present for every result status |
 | `workers` | Number of computational workers |
-| `warmup_seconds`, `measurement_seconds` | Requested windows |
+| `warmup_seconds`, `measurement_seconds` | Requested warmup and fixed duration or auto limit (0 for unlimited) |
+| `mode` | Requested duration in seconds or `'auto'` |
+| `max_deviation_percent`, `confidence_percent` | Requested relative error and confidence in percent for auto. Both are `None` for fixed runs. |
+| `target_met` | Final precision verdict for a completed automatic measurement, otherwise `None` |
 | `elapsed_seconds`, `iterations` | Actual measured wall time and completed work |
-| `checksum` | XOR of final per-worker checksums; diagnostic, not a score |
+| `checksum` | XOR of the final worker checksums. This diagnostic includes warmup and any batches finishing after an early stop. It does not enter the score. |
 | `samples` | Measurement intervals of approximately one second, with the final interval handled as described above |
 | `variation_percent`, `unstable` | Time-weighted coefficient of variation, and whether it exceeds 10% |
 
@@ -482,9 +796,8 @@ The historical calibration used **1248 seconds (20 minutes 48 seconds) of
 warmup before every measurement**. This is the conservative 960-second plateau
 boundary plus 30%, based on both throughput and thermal establishment. There
 was no substantial prolonged throughput decline during profiling. The
-library's runtime defaults remain **120 seconds warmup / 60 seconds
-measurement**; callers can choose their own windows. The reference warmup is
-recorded provenance, not an automatic runtime setting.
+library's fixed-duration defaults remain **120 seconds warmup / 60 seconds
+measurement**. The reference warmup describes the calibration only.
 
 The metadata types are `ReferenceMachine`, `ReferenceRun` and
 `ReferenceBenchmarkResult` in Rust and Python. Both languages use these fields.
@@ -544,10 +857,11 @@ settings are comparable.
 
 Source consumers need Rust 1.74 or newer. Published native binaries use the
 pinned release toolchain described under [Publishing](#publishing).
+For automatic duration, see [`run_auto` and `run_all_auto`](#rust-and-c).
 
 ```toml
 [dependencies]
-benchset = "0.0.13"
+benchset = "0.0.14"
 # For changes from a local source checkout, use:
 # benchset = { path = "../benchset" }
 ```
@@ -599,6 +913,7 @@ cargo build --release --locked
 Artifacts include `.a`/`.lib` for static linking and `.dylib`/`.so`/`.dll` for
 dynamic loading. `include/benchset.h` documents structures, status codes and
 lifetime rules. `examples/native/c.c` demonstrates configuration and progress.
+For automatic duration, see [`benchset_create_auto` and `benchset_suite_create_auto`](#rust-and-c).
 
 Clang clients can also import the C API as `CBenchset`. Add the archive's
 `include/` directory to the header search path and keep `module.modulemap`

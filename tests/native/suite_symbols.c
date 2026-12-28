@@ -6,6 +6,14 @@
 /* A host with exported benchset symbols must not intercept calls within the library. */
 static unsigned host_calls;
 
+/* Catch auto configuration calling through the public fixed-mode symbol.
+ * ELF can resolve that call to the host even for a handle opened with RTLD_LOCAL. */
+int32_t benchset_default_config(BenchsetConfig *config) {
+    (void)config;
+    ++host_calls;
+    return 0;
+}
+
 uint32_t benchset_run_all_observed(BenchsetSuiteHandle *handle, const BenchsetConfig *config,
                                   BenchsetSuiteProgressCallback progress, BenchsetResultCallback result, void *user) {
     (void)handle;
@@ -50,6 +58,7 @@ int main(void) {
     void *image = dlopen("libbenchset.so", RTLD_NOW | RTLD_LOCAL);
     assert(image);
     LOAD(benchset_default_config);
+    LOAD(benchset_default_auto_config);
     LOAD(benchset_suite_create);
     LOAD(benchset_run_all);
     LOAD(benchset_run_all_observed);
@@ -60,7 +69,10 @@ int main(void) {
     LOAD(benchset_suite_free);
 
     BenchsetConfig config;
+    assert(native_benchset_default_auto_config(&config));
+    assert(config.warmup_seconds == 0 && config.measurement_seconds == 120);
     assert(native_benchset_default_config(&config));
+    assert(config.warmup_seconds == 120 && config.measurement_seconds == 60);
     config.warmup_seconds = 0;
     config.measurement_seconds = 0;
     for (unsigned mode = 0; mode < 3; ++mode) {

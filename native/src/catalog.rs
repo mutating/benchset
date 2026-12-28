@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 
 pub const DEFAULT_WARMUP_SECONDS: f64 = 120.0;
 pub const DEFAULT_MEASUREMENT_SECONDS: f64 = 60.0;
+pub const DEFAULT_AUTO_MAX_SECONDS: f64 = 120.0;
+pub const DEFAULT_MAX_DEVIATION_PERCENT: f64 = 5.0;
+pub const DEFAULT_CONFIDENCE_PERCENT: f64 = 95.0;
 /// Benchmark order for the CPU suite.
 pub const BENCHMARKS: [Benchmark; 2] = [Benchmark::SingleCore, Benchmark::MultiCore];
 /// Memory benchmarks available as individual runs.

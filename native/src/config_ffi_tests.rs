@@ -261,6 +261,21 @@ fn validation_rules_and_messages_preserve_each_interface() {
             "measurement_seconds must be finite and positive",
             "--duration must be finite and positive",
         ),
+        (
+            4,
+            "max_deviation_percent must be finite and strictly between 0 and 100",
+            "--max-deviation-percent must be finite and strictly between 0 and 100",
+        ),
+        (
+            5,
+            "confidence_percent must be finite and strictly between 0 and 100",
+            "--confidence-percent must be finite and strictly between 0 and 100",
+        ),
+        (
+            6,
+            "max_measurement_seconds must be finite and positive or None",
+            "--max-duration must be finite and positive or none",
+        ),
         (999, "", ""),
     ] {
         unsafe {

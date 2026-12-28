@@ -175,10 +175,10 @@ fn single_worker_checksum_matches_all_completed_kernel_steps() {
         let mut observed = false;
         let result = run_with(
             Benchmark::SingleCore,
-            Options {
+            RunOptions::Fixed(Options {
                 measurement,
                 ..options()
-            },
+            }),
             &Cancellation::default(),
             &mut |_| {
                 if !observed {
@@ -550,14 +550,14 @@ fn callback_delay_is_excluded_from_throughput_elapsed() {
         let mut events = Vec::new();
         let result = run_with(
             Benchmark::SingleCore,
-            Options {
+            RunOptions::Fixed(Options {
                 warmup: if warmup {
                     Duration::from_millis(20)
                 } else {
                     Duration::ZERO
                 },
                 ..options()
-            },
+            }),
             &cancellation,
             &mut |p| {
                 events.push(p);
@@ -662,6 +662,8 @@ impl Runtime for FaultRuntime {
     }
 }
 
+/// Inject failures at each worker startup stage. Check that every started
+/// thread has exited and the process can run another benchmark immediately.
 #[test]
 fn initialization_faults_join_partial_workers_and_recover() {
     let _serial = TEST_LOCK.lock().unwrap();
@@ -677,10 +679,10 @@ fn initialization_faults_join_partial_workers_and_recover() {
         let cancellation = Cancellation::default();
         let result = run_with(
             Benchmark::MultiCore,
-            Options {
+            RunOptions::Fixed(Options {
                 measurement: Duration::from_secs(10),
                 ..options()
-            },
+            }),
             &cancellation,
             &mut |_| {},
             Arc::new(FaultRuntime {
@@ -895,6 +897,8 @@ fn failed_cancelled_and_no_work_statistics_keep_diagnostics() {
     }
 }
 
+/// A late counter sample beyond shutdown must be replaced while earlier CPU timings
+/// and the measured iteration total remain intact.
 #[test]
 fn sample_repair_retains_valid_history_and_rebuilds_only_the_tail() {
     let mut result = fresh_result();
@@ -914,13 +918,15 @@ fn sample_repair_retains_valid_history_and_rebuilds_only_the_tail() {
     ];
     result.elapsed_seconds = 1.25;
     result.iterations = 70;
-    finish_samples(&mut result);
+    finish_window(&mut result, false, None);
     assert_eq!(
         result.samples.iter().map(sample_fields).collect::<Vec<_>>(),
         vec![(0.75, 0.75, 30, 40.0), (1.25, 0.5, 40, 80.0)]
     );
 }
 
+/// Vary the worker finish time around the recorded sample boundaries to ensure that
+/// fixed runs never double-count work or emit an empty final sample.
 #[test]
 fn final_sample_repairs_snapshot_after_worker_finish() {
     for elapsed in [0.0, 0.99, 1.0, 1.99, 2.0, 2.01] {
@@ -941,7 +947,7 @@ fn final_sample_repairs_snapshot_after_worker_finish() {
         ];
         result.elapsed_seconds = elapsed;
         result.iterations = 208;
-        finish_samples(&mut result);
+        finish_window(&mut result, false, None);
         if elapsed == 0.0 {
             assert!(result.samples.is_empty());
         } else {
@@ -978,35 +984,39 @@ fn final_sample_repairs_snapshot_after_worker_finish() {
     }
 }
 
+/// Pin both phase boundaries to synthetic clock offsets, including the
+/// final nanosecond. Without a deadline even a late sample stays eligible.
 #[test]
 fn timing_uses_half_open_phases_and_periodic_measurement_samples() {
     let start = Instant::now();
-    let times = Timing {
-        start,
-        warm_end: start + Duration::from_secs(1),
-        end: start + Duration::from_secs(5),
-    };
+    let warmup = Duration::from_secs(1);
+    let times = Timing::new(start, warmup, Some(Duration::from_secs(4))).unwrap();
+    assert_eq!(times.start, start);
+    assert_eq!(times.warm_end, start + warmup);
+    assert_eq!(times.end, Some(start + Duration::from_secs(5)));
     assert!(times.is_warmup(times.warm_end - Duration::from_nanos(1)));
     assert!(!times.is_warmup(times.warm_end));
-    assert!(!times.is_warmup(times.end));
-    assert!(!Timing {
-        warm_end: start,
-        ..times
-    }
-    .is_warmup(start));
-    for (offset_ns, last_elapsed, expected) in [
-        (0, 0.0, None),
-        (1_000_000_000, 0.0, None),
-        (1_999_999_999, 0.0, None),
-        (2_000_000_000, 0.0, Some(1.0)),
-        (2_100_000_000, 1.0, None),
-        (2_500_000_000, 0.5, Some(1.5)),
-        (3_000_000_000, 1.0, Some(2.0)),
-        (5_000_000_000, 0.0, None),
-        (5_000_000_001, 0.0, None),
+    assert!(!times.is_warmup(times.end.unwrap()));
+    let open = Timing::new(start, Duration::ZERO, None).unwrap();
+    assert!(!open.is_warmup(start));
+    assert_eq!(open.end, None);
+    assert!(open.sample_due(start + Duration::from_secs(121), 121.0));
+    // Supply a full interval outside the window to test the phase checks
+    // independently of the minimum time since the previous sample.
+    for (offset_ns, interval, expected) in [
+        (0, 1.0, false),
+        (999_999_999, 1.0, false),
+        (1_000_000_000, 0.0, false),
+        (1_999_999_999, 0.999_999_999, false),
+        (2_000_000_000, 1.0, true),
+        (2_100_000_000, 0.1, false),
+        (2_500_000_000, 1.5, true),
+        (4_999_999_999, 1.0, true),
+        (5_000_000_000, 1.0, false),
+        (5_000_000_001, 1.0, false),
     ] {
         assert_eq!(
-            times.sample_elapsed(start + Duration::from_nanos(offset_ns), last_elapsed),
+            times.sample_due(start + Duration::from_nanos(offset_ns), interval),
             expected
         );
     }
@@ -1163,4 +1173,40 @@ fn counter_aggregation_preserves_measurement_work_max_finish_and_xor() {
         (result.iterations, result.elapsed_seconds, result.checksum),
         (0, 0.0, 0)
     );
+}
+
+/// A broken single worker cannot rely on a healthy peer to report time. Panic
+/// during warmup and measurement separately to check that only measured time
+/// reaches both the failed result and its terminal progress event.
+#[test]
+fn worker_panic_preserves_time_after_warmup() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    for warmup in [Duration::ZERO, Duration::from_secs(60)] {
+        let settings = AutoOptions {
+            warmup,
+            max_measurement: None,
+            ..AutoOptions::default()
+        };
+        let mut events = Vec::new();
+        let token = Cancellation::default();
+        let result = run_with(
+            Benchmark::SingleCore,
+            RunOptions::Auto(settings),
+            &token,
+            &mut |p| events.push(p),
+            Arc::new(FaultRuntime {
+                fault: Fault::WorkerPanic,
+                active: Arc::new(AtomicUsize::new(0)),
+                cancellation: token.clone(),
+            }),
+        );
+        assert_eq!(result.status, Status::Failed);
+        assert!(result.reason.contains("worker panicked"));
+        assert_eq!(result.elapsed_seconds > 0.0, warmup.is_zero());
+        assert_eq!(
+            events.last().unwrap().phase_elapsed_seconds,
+            result.elapsed_seconds
+        );
+        assert_eq!(result.samples.len(), usize::from(warmup.is_zero()));
+    }
 }

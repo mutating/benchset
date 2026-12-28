@@ -89,6 +89,7 @@ fn main() {
         concat!(
         "{{\"benchmarks\":[{}],\"memory_benchmarks\":[{}],\"benchmarks_docs\":{{{}}},",
         "\"default_warmup_seconds\":{:?},\"default_measurement_seconds\":{:?},",
+        "\"default_auto_max_seconds\":{:?},\"default_max_deviation_percent\":{:?},\"default_confidence_percent\":{:?},",
         "\"reference_machine\":{{\"name\":{},\"short_name\":{},\"os_name\":{},\"os_version\":{},",
         "\"cpu_architecture\":{},\"memory_bytes\":{},\"cpu_cores\":{}}},",
         "\"reference_run\":{},\"memory_reference_run\":{}}}\n"
@@ -98,6 +99,9 @@ fn main() {
         documentation(),
         catalog::DEFAULT_WARMUP_SECONDS,
         catalog::DEFAULT_MEASUREMENT_SECONDS,
+        catalog::DEFAULT_AUTO_MAX_SECONDS,
+        catalog::DEFAULT_MAX_DEVIATION_PERCENT,
+        catalog::DEFAULT_CONFIDENCE_PERCENT,
         quoted(machine.name),
         quoted(machine.short_name),
         quoted(machine.os_name),

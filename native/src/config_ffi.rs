@@ -136,6 +136,11 @@ pub extern "C" fn benchset_duration_error(warmup: f64, measurement: f64) -> u32 
 }
 
 #[no_mangle]
+pub extern "C" fn benchset_auto_error(target: AutoTarget) -> u32 {
+    target.error()
+}
+
+#[no_mangle]
 pub extern "C" fn benchset_validation_error(benchmark: u32, warmup: f64, measurement: f64) -> u32 {
     if Benchmark::from_id(benchmark).is_none() {
         1
@@ -153,6 +158,12 @@ pub extern "C" fn benchset_validation_message(error: u32, cli: u32) -> *const c_
         (3, false) => b"measurement_seconds must be finite and positive\0",
         (2, true) => b"--warmup must be finite and nonnegative\0",
         (3, true) => b"--duration must be finite and positive\0",
+        (4, false) => b"max_deviation_percent must be finite and strictly between 0 and 100\0",
+        (4, true) => b"--max-deviation-percent must be finite and strictly between 0 and 100\0",
+        (5, false) => b"confidence_percent must be finite and strictly between 0 and 100\0",
+        (5, true) => b"--confidence-percent must be finite and strictly between 0 and 100\0",
+        (6, false) => b"max_measurement_seconds must be finite and positive or None\0",
+        (6, true) => b"--max-duration must be finite and positive or none\0",
         _ => b"\0",
     };
     message.as_ptr().cast()

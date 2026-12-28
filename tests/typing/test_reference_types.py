@@ -8,12 +8,12 @@ import pytest
 
 
 @pytest.mark.parametrize(('fixture', 'expected_status'), [
-    ('reference_positive.py', 0), ('reference_negative.py', 1),
+    ('reference_positive.py', 0), ('measurement_positive.py', 0), ('reference_negative.py', 1),
 ])
 def test_result_reference_public_type_contract(
     tmp_path: Path, fixture: str, expected_status: int,
 ) -> None:
-    """Catch public annotation regressions, including the fixed benchmark tuple and score types."""
+    """Check reference types, client mode overrides and automatic constructor keywords with real mypy consumers."""
     source = Path(__file__).with_name(fixture)
     result = subprocess.run([
         sys.executable, '-m', 'mypy', '--strict', '--disallow-any-expr',

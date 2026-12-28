@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
-    finish_result, finish_samples, measure_batches, memory_observation, memory_poll,
-    memory_window_elapsed, BenchmarkResult, Cancellation, Options, Sample, WarmupGate,
-    BATCH_ITERATIONS, POLL_INTERVAL,
+    counter_observation, finish_result, finish_window, measure_batches, memory_poll,
+    window_elapsed, BenchmarkResult, Cancellation, Options, Sample, WarmupGate, BATCH_ITERATIONS,
+    POLL_INTERVAL,
 };
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -244,21 +244,23 @@ fn cancellation_published_during_the_clock_read_prevents_the_next_batch() {
     assert_eq!(iterations.load(Ordering::Relaxed), 0);
 }
 
+/// Model a slow counter read and a read across the deadline. Reject both so neither
+/// can look like a full, fast interval. Use the midpoint for a sound observation.
 #[test]
 fn progress_and_samples_share_a_consistent_counter_observation() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let duration = Duration::from_secs(3);
     assert_eq!(
-        memory_observation(start, duration, at(1000), at(1500)),
+        counter_observation(start, duration, at(1000), at(1500)),
         None
     );
     assert_eq!(
-        memory_observation(start, duration, at(2999), at(3000)),
+        counter_observation(start, duration, at(2999), at(3000)),
         None
     );
     assert_eq!(
-        memory_observation(start, duration, at(1000), at(1002)),
+        counter_observation(start, duration, at(1000), at(1002)),
         Some(at(1001))
     );
 }
@@ -275,6 +277,8 @@ fn the_first_cancellation_request_is_sticky_across_clones() {
     assert_eq!(token.requested_at(), Some(first));
 }
 
+/// Pin the start, deadline and in-flight batch boundaries using synthetic clock
+/// readings so cancellation cannot shorten completed work or count idle shutdown.
 #[test]
 fn memory_elapsed_uses_the_request_time_for_early_and_late_cancellation() {
     let origin = Instant::now();
@@ -282,26 +286,22 @@ fn memory_elapsed_uses_the_request_time_for_early_and_late_cancellation() {
     let window = Duration::from_millis(75);
     let early = start + Duration::from_millis(25);
     let late = start + Duration::from_millis(200);
-    assert_eq!(memory_window_elapsed(None, window, Some(origin), 0.0), 0.0);
+    assert_eq!(window_elapsed(None, window, Some(origin), 0.0), 0.0);
+    assert_eq!(window_elapsed(Some(start), window, Some(origin), 0.0), 0.0);
     assert_eq!(
-        memory_window_elapsed(Some(start), window, Some(origin), 0.0),
-        0.0
-    );
-    assert_eq!(
-        memory_window_elapsed(Some(start), window, Some(early), 0.01),
+        window_elapsed(Some(start), window, Some(early), 0.01),
         0.025
     );
+    assert_eq!(window_elapsed(Some(start), window, Some(early), 0.03), 0.03);
     assert_eq!(
-        memory_window_elapsed(Some(start), window, Some(early), 0.03),
-        0.03
-    );
-    assert_eq!(
-        memory_window_elapsed(Some(start), window, Some(late), 0.001),
+        window_elapsed(Some(start), window, Some(late), 0.001),
         0.075
     );
-    assert_eq!(memory_window_elapsed(Some(start), window, None, 0.08), 0.08);
+    assert_eq!(window_elapsed(Some(start), window, None, 0.08), 0.08);
 }
 
+/// Merge a two-microsecond last batch into the previous memory interval to prevent
+/// an inflated rate from changing the stability verdict.
 #[test]
 fn a_short_tail_does_not_make_a_steady_run_appear_unstable() {
     for benchmark in crate::MEMORY_BENCHMARKS {
@@ -322,7 +322,7 @@ fn a_short_tail_does_not_make_a_steady_run_appear_unstable() {
                 iterations_per_second: 8_000.0 / 1.000999,
             },
         ];
-        finish_samples(&mut result);
+        finish_window(&mut result, false, None);
         finish_result(&mut result, false, false);
         assert_eq!(result.samples.len(), 2);
         assert_eq!(result.samples[1].iterations, 8_008);
@@ -332,6 +332,8 @@ fn a_short_tail_does_not_make_a_steady_run_appear_unstable() {
     }
 }
 
+/// A one-second tail with a nanosecond offset still counts as a separate observation.
+/// Keeping it exposes the real slowdown despite floating point conversion.
 #[test]
 fn a_full_second_tail_contributes_to_stability_at_the_nanosecond_boundary() {
     for benchmark in crate::MEMORY_BENCHMARKS {
@@ -345,7 +347,7 @@ fn a_full_second_tail_contributes_to_stability_at_the_nanosecond_boundary() {
             iterations: 80_000,
             iterations_per_second: 80_000.0 / first_seconds,
         });
-        finish_samples(&mut result);
+        finish_window(&mut result, false, None);
         finish_result(&mut result, false, false);
         assert_eq!(result.samples.len(), 2);
         assert_eq!(result.samples[1].iterations, 20_000);

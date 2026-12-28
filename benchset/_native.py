@@ -15,6 +15,7 @@ from typing import (
     Any,
     Callable,
     List,
+    NamedTuple,
     Optional,
     Tuple,
     cast,
@@ -35,6 +36,9 @@ from benchset._signal_state import (
     _SignalHandler,
 )
 from benchset.models import (
+    DEFAULT_AUTO_MAX_SECONDS,
+    DEFAULT_CONFIDENCE_PERCENT,
+    DEFAULT_MAX_DEVIATION_PERCENT,
     AggregatedScores,
     BenchmarkResult,
     Progress,
@@ -46,6 +50,29 @@ from benchset.models import (
 )
 
 ABI_VERSION = 1
+
+
+class _Auto(NamedTuple):
+    max_measurement_seconds: Optional[float] = DEFAULT_AUTO_MAX_SECONDS
+    max_deviation_percent: float = DEFAULT_MAX_DEVIATION_PERCENT
+    confidence_percent: float = DEFAULT_CONFIDENCE_PERCENT
+
+    @property
+    def limit(self) -> float:
+        # Only automatic C handles interpret zero as an open-ended window.
+        return 0.0 if self.max_measurement_seconds is None else self.max_measurement_seconds
+
+
+def _failed_result(  # noqa: PLR0913 - retain requested settings and actual duration separately.
+    name: str, reason: str, warmup: float, measurement: float, auto: Optional[_Auto], elapsed: float = 0.0,
+) -> BenchmarkResult:
+    """Retain the requested settings even when there is no native result."""
+    return BenchmarkResult(
+        benchmark=name, reason=reason, warmup_seconds=warmup, measurement_seconds=measurement, elapsed_seconds=elapsed,
+        mode='auto' if auto else None,
+        max_deviation_percent=auto.max_deviation_percent if auto else None,
+        confidence_percent=auto.confidence_percent if auto else None,
+    )
 
 
 if TYPE_CHECKING:  # pragma: no cover — Only the type checker uses this alias.
@@ -186,6 +213,18 @@ class Config(ctypes.Structure):
     ]
 
 
+class CAutoTarget(ctypes.Structure):
+    _fields_ = [('max_deviation_percent', ctypes.c_double), ('confidence_percent', ctypes.c_double)]  # noqa: RUF012
+
+
+class CMeasurement(ctypes.Structure):
+    _fields_ = [  # noqa: RUF012
+        ('mode', ctypes.c_uint32), ('target_met', ctypes.c_uint32),
+        ('measurement_seconds', ctypes.c_double),
+        *CAutoTarget._fields_,
+    ]
+
+
 class CProgress(ctypes.Structure):
     _fields_ = [  # noqa: RUF012 — ctypes requires this mutable class attribute.
         ('phase', ctypes.c_uint32),
@@ -302,19 +341,24 @@ class _SuiteConfigurationError(BaseException):
 
 
 class _BenchmarkExecutionError(RuntimeError):
-    """Carry the workload selected by the execution comparison."""
+    """Carry the selected workload and any time measured before a read error."""
 
-    def __init__(self, benchmark: str, error: Exception) -> None:
+    def __init__(self, benchmark: str, error: Exception, elapsed: float = 0.0) -> None:
         super().__init__()
         self.benchmark = benchmark
         self.error = error
+        self.elapsed = elapsed
 
     def __str__(self) -> str:
         return str(self.error)
 
 
 class Native:
-    def __init__(self) -> None:
+    # Only the underlying library is shared. Each run owns its bindings and policy.
+    _auto: Optional[_Auto] = None
+
+    def __init__(self, auto: Optional[_Auto] = None) -> None:
+        self._auto = auto
         filename = (
             'benchset.dll'
             if sys.platform == 'win32'
@@ -388,6 +432,17 @@ class Native:
             'benchset_suite_result': ([ctypes.c_void_p, ctypes.POINTER(CSuiteResult), ctypes.c_uint32], ctypes.c_int32),
             'benchset_copy_double': ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int32),
         }
+        if auto is not None:
+            signatures.update({
+                'benchset_create_auto': ([CAutoTarget], ctypes.c_void_p),
+                'benchset_suite_create_auto': ([CAutoTarget], ctypes.c_void_p),
+                'benchset_auto_error': ([CAutoTarget], ctypes.c_uint32),
+                'benchset_measurement': (
+                    # byref and sizeof describe the output buffer. A typed pointer
+                    # would pin every reloaded CMeasurement in older ctypes caches.
+                    [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int32,
+                ),
+            })
         for name, (arguments, result) in signatures.items():
             try:
                 function = getattr(self.lib, name)
@@ -457,6 +512,10 @@ class Native:
         self, benchmark: str, warmup: float, measurement: float, *, wrap_host: bool = False,
     ) -> Tuple[int, Optional[str]]:
         benchmark_id = self.benchmark_id(benchmark, wrap_host=wrap_host)
+        # This fixed-duration check validates the name and warmup first.
+        # auto_error checks the real limit, including the unlimited case.
+        if self._auto is not None:
+            measurement = DEFAULT_AUTO_MAX_SECONDS
         code = self.lib.benchset_validation_error(benchmark_id, self.double(warmup), self.double(measurement))
         if not code:
             return benchmark_id, None
@@ -475,10 +534,30 @@ class Native:
 
     def duration_error(self, warmup: float, measurement: float) -> Optional[str]:
         code = self.lib.benchset_duration_error(self.double(warmup), self.double(measurement))
-        return str(self.lib.benchset_validation_message(code, 1).decode('utf-8')) if code else None
+        if code:
+            return str(self.lib.benchset_validation_message(code, 1).decode('utf-8'))
+        return self.auto_error(self._auto, cli=True) if self._auto is not None else None
+
+    def _target(self, auto: _Auto) -> CAutoTarget:
+        target = CAutoTarget()
+        self.double(auto.max_deviation_percent, ctypes.byref(target, CAutoTarget.max_deviation_percent.offset))
+        self.double(auto.confidence_percent, ctypes.byref(target, CAutoTarget.confidence_percent.offset))
+        return target
+
+    def auto_error(self, auto: _Auto, *, cli: bool = False) -> Optional[str]:
+        limit = auto.max_measurement_seconds
+        if limit is not None and self.lib.benchset_duration_error(0, self.double(limit)):
+            code = 6
+        else:
+            code = self.lib.benchset_auto_error(self._target(auto))
+        return str(self.lib.benchset_validation_message(code, cli).decode('utf-8')) if code else None
 
     def create(self, suite: bool = False) -> int:
-        handle = self.lib.benchset_suite_create() if suite else self.lib.benchset_create()
+        if self._auto is None:
+            handle = self.lib.benchset_suite_create() if suite else self.lib.benchset_create()
+        else:
+            create = self.lib.benchset_suite_create_auto if suite else self.lib.benchset_create_auto
+            handle = create(self._target(self._auto))
         if not handle:
             raise RuntimeError('native library could not allocate a benchmark handle')
         return int(handle)
@@ -523,6 +602,13 @@ class Native:
             except BaseException:  # noqa: BLE001 — User exception formatters can fail too.
                 message = f'progress callback failed: {type(errors[0]).__name__}'
         unit, reference_run = _score_metadata(BENCHMARK_NAMES.get(value.benchmark, benchmark))
+        auto = None
+        if self._auto is not None:
+            auto = CMeasurement()
+            if not self.lib.benchset_measurement(handle, ctypes.byref(auto), ctypes.sizeof(auto)):
+                raise RuntimeError('native measurement settings are unavailable')
+            if not auto.mode:
+                auto = None
         snapshot = BenchmarkResult(
             benchmark=benchmark, status=status, reason=message,
             score=value.score if status == 'completed' else None, unit=unit, workers=value.workers,
@@ -532,6 +618,10 @@ class Native:
             unstable=bool(value.unstable),
             pi_equivalent=value.pi_equivalent if status == 'completed' and value.has_pi_equivalent else None,
             reference_run=reference_run,
+            mode='auto' if auto else None,
+            max_deviation_percent=auto.max_deviation_percent if auto else None,
+            confidence_percent=auto.confidence_percent if auto else None,
+            target_met=bool(auto.target_met) if auto and status == 'completed' else None,
         )
         return _with_docs(snapshot)
 
@@ -542,8 +632,13 @@ class Native:
         benchmark_id = self.benchmark_id(benchmark, execution=True)
         name = _result_name(benchmark, benchmark_id)
         errors: List[BaseException] = []
+        elapsed = 0.0
 
         def callback(pointer: ctypes.POINTER(CProgress), _user: object) -> None:  # type: ignore[valid-type]
+            nonlocal elapsed
+            # Terminal progress carries the exact duration even if a result getter fails.
+            if pointer.contents.phase >= 3:
+                elapsed = pointer.contents.phase_elapsed_seconds
             if on_progress is not None and not errors:
                 try:
                     on_progress(self.progress(name, pointer.contents))
@@ -557,9 +652,9 @@ class Native:
             self.lib.benchset_run(handle, ctypes.byref(config), c_callback, None)
             return self.result(handle, name, errors)
         except (OSError, RuntimeError, OverflowError) as error:
-            if type(benchmark) is str:
+            if type(benchmark) is str and not elapsed:
                 raise
-            raise _BenchmarkExecutionError(name, error) from error
+            raise _BenchmarkExecutionError(name, error, elapsed) from error
         finally:
             # User tracebacks retain the callback frame and its captured data.
             errors.clear()
@@ -570,6 +665,7 @@ class Native:
         on_result: Optional[Callable[[BenchmarkResult], bool]] = None,
         convert_windows: Optional[Callable[[], Tuple[float, float]]] = None,
     ) -> SuiteResult:
+        auto = self._auto
         config = self.config(0, warmup_seconds, measurement_seconds)
         names = BENCHMARK_NAMES
         results: List[BenchmarkResult] = []
@@ -579,9 +675,11 @@ class Native:
         unavailable = False
         configured = False
         current_warmup, current_measurement = warmup_seconds, measurement_seconds
+        elapsed = 0.0
 
         def configure(_benchmark: int, pointer: ctypes.POINTER(Config), _user: object) -> int:  # type: ignore[valid-type]
-            nonlocal configured, current_warmup, current_measurement
+            nonlocal configured, current_warmup, current_measurement, elapsed
+            elapsed = 0.0
             try:
                 # The public runner already converted the first pair before loading.
                 if configured and convert_windows is not None:
@@ -596,17 +694,19 @@ class Native:
                 return 0
 
         def progress(pointer: ctypes.POINTER(CSuiteProgress), _user: object) -> None:  # type: ignore[valid-type]
+            nonlocal elapsed
+            value = pointer.contents
+            if value.progress.phase >= 3:
+                elapsed = value.progress.phase_elapsed_seconds
             if on_progress is not None and not errors and not failures:
                 try:
-                    value = pointer.contents
                     on_progress(self.progress(names[value.benchmark], value.progress))
                 except BaseException as error:  # noqa: BLE001 — Python exceptions cannot cross C.
                     errors.append(error)
                     self.cancel(handle, True)
 
         def failed(name: str, reason: str) -> BenchmarkResult:
-            return _with_docs(BenchmarkResult(name, reason=reason, warmup_seconds=current_warmup,
-                                              measurement_seconds=current_measurement))
+            return _with_docs(_failed_result(name, reason, current_warmup, current_measurement, auto, elapsed))
 
         def completed(benchmark: int, child: int, _user: object) -> int:
             nonlocal unavailable
@@ -636,10 +736,23 @@ class Native:
             if failures:
                 raise failures[0]
             value = CSuiteResult()
-            if not self.lib.benchset_suite_result(handle, ctypes.byref(value), ctypes.sizeof(value)):
-                raise RuntimeError('native library did not return a suite result')
-            if value.result_count != len(results):
-                raise RuntimeError('native suite results are unavailable')
+            summary_error = None
+            try:
+                if not self.lib.benchset_suite_result(handle, ctypes.byref(value), ctypes.sizeof(value)):
+                    summary_error = 'native library did not return a suite result'
+                elif value.result_count != len(results):
+                    summary_error = 'native suite results are unavailable'
+            except (OSError, RuntimeError, OverflowError) as error:
+                summary_error = str(error)
+            if summary_error is not None:
+                # The child results were already measured and delivered. Keep
+                # their timing, with the last child carrying the suite failure.
+                if not results:
+                    raise RuntimeError(summary_error)
+                results[-1] = failed(results[-1].benchmark, summary_error)
+                if on_result is not None:
+                    on_result(results[-1])
+                return SuiteResult(tuple(results), AggregatedScores())
             scores = value.aggregated_scores
             equivalent = scores.pi_equivalent if scores.has_pi_equivalent and not errors and not unavailable else None
             return SuiteResult(tuple(results), AggregatedScores(equivalent))
