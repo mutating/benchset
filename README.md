@@ -861,7 +861,7 @@ For automatic duration, see [`run_auto` and `run_all_auto`](#rust-and-c).
 
 ```toml
 [dependencies]
-benchset = "0.0.13"
+benchset = "0.0.14"
 # For changes from a local source checkout, use:
 # benchset = { path = "../benchset" }
 ```
