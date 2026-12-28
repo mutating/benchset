@@ -394,16 +394,27 @@ struct Timing {
 }
 
 impl Timing {
+    fn new(start: Instant, warmup: Duration, limit: Option<Duration>) -> Option<Self> {
+        let warm_end = start.checked_add(warmup)?;
+        let end = match limit {
+            Some(duration) => Some(warm_end.checked_add(duration)?),
+            None => None,
+        };
+        Some(Self {
+            start,
+            warm_end,
+            end,
+        })
+    }
+
     fn is_warmup(self, now: Instant) -> bool {
         now < self.warm_end
     }
 
-    fn sample_elapsed(self, now: Instant, last_elapsed: f64) -> Option<f64> {
-        if self.is_warmup(now) || self.end.is_some_and(|end| now >= end) {
-            return None;
-        }
-        let elapsed = now.duration_since(self.warm_end).as_secs_f64();
-        (elapsed - last_elapsed >= SAMPLE_SECONDS).then_some(elapsed)
+    fn sample_due(self, now: Instant, interval: f64) -> bool {
+        !self.is_warmup(now)
+            && !self.end.is_some_and(|end| now >= end)
+            && interval >= SAMPLE_SECONDS
     }
 }
 
@@ -643,18 +654,14 @@ fn run_with(
     on_progress: &mut dyn FnMut(Progress),
     runtime: Arc<dyn Runtime>,
 ) -> BenchmarkResult {
-    let (options, target, unlimited) = match settings {
-        RunOptions::Fixed(options) => (options, None, false),
-        RunOptions::Auto(auto) => (
-            auto.windows(),
-            Some(auto.target),
-            auto.max_measurement.is_none(),
-        ),
+    let (options, target, limit) = match settings {
+        RunOptions::Fixed(options) => (options, None, Some(options.measurement)),
+        RunOptions::Auto(auto) => (auto.windows(), Some(auto.target), auto.max_measurement),
     };
-    let mut requested = options;
-    if unlimited {
-        requested.measurement = Duration::ZERO;
-    }
+    let requested = Options {
+        warmup: options.warmup,
+        measurement: limit.unwrap_or(Duration::ZERO),
+    };
     let error = if options.measurement.is_zero() {
         Some("measurement duration must be positive")
     } else {
@@ -830,31 +837,17 @@ fn run_with(
         }
     }
     let start = Instant::now();
-    let times = match start.checked_add(options.warmup).and_then(|warm_end| {
-        let end = if unlimited {
-            None
-        } else {
-            Some(warm_end.checked_add(options.measurement)?)
-        };
-        Some(Timing {
-            start,
-            warm_end,
-            end,
-        })
-    }) {
-        Some(times) => times,
-        None => {
-            stop.store(true, Ordering::Relaxed);
-            release(&start_gate);
-            result.reason = "requested duration exceeds the monotonic clock range".into();
-            return result;
-        }
+    let Some(times) = Timing::new(start, options.warmup, limit) else {
+        stop.store(true, Ordering::Relaxed);
+        release(&start_gate);
+        result.reason = "requested duration exceeds the monotonic clock range".into();
+        return result;
     };
     timing
         .set(times)
         .expect("timing is initialized exactly once");
     release(&start_gate);
-    let total_seconds = if unlimited {
+    let total_seconds = if limit.is_none() {
         f64::INFINITY
     } else {
         options.warmup.as_secs_f64() + options.measurement.as_secs_f64()
@@ -869,8 +862,7 @@ fn run_with(
     let mut last_sample_elapsed = 0.0;
     let mut last_sample_iterations = 0;
     let mut monitor = auto::Monitor::default();
-    let mut precision_stop = None;
-    loop {
+    let precision_stop = loop {
         let now = Instant::now();
         let measurement_start = window_start().filter(|&start| start <= now);
         let warmup = measurement_start.is_none();
@@ -889,26 +881,25 @@ fn run_with(
             let phase_elapsed = observed
                 .saturating_duration_since(phase_start)
                 .as_secs_f64();
-            let sample_elapsed = if memory {
-                (!warmup && memory_sample_is_full(last_sample_elapsed, phase_elapsed))
-                    .then_some(phase_elapsed)
+            let sample_due = if memory {
+                !warmup && memory_sample_is_full(last_sample_elapsed, phase_elapsed)
             } else {
-                times.sample_elapsed(observed, last_sample_elapsed)
+                times.sample_due(observed, phase_elapsed - last_sample_elapsed)
             };
-            if let Some(elapsed) = sample_elapsed {
+            if sample_due {
                 append_sample(
                     &mut result.samples,
-                    elapsed,
+                    phase_elapsed,
                     iterations,
                     &mut last_sample_elapsed,
                     &mut last_sample_iterations,
                 );
-                precision_stop = target
+                let accepted = target
                     .and_then(|t| monitor.observe(t, result.samples.last().unwrap(), iterations));
-                if precision_stop.is_some() {
+                if accepted.is_some() {
                     // Stop the workers before another (possibly slow) progress callback.
                     // This is a normal completion and must not set the sticky cancellation token.
-                    break;
+                    break accepted;
                 }
             }
             if last_phase != phase
@@ -950,10 +941,10 @@ fn run_with(
             (false, POLL_INTERVAL)
         };
         if cancellation.is_cancelled() || done || stop.load(Ordering::Relaxed) {
-            break;
+            break None;
         }
         thread::sleep(POLL_INTERVAL.min(remaining));
-    }
+    };
     stop.store(true, Ordering::Relaxed);
     let mut panicked = false;
     for handle in workers.handles.drain(..) {

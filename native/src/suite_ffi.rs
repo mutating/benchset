@@ -210,8 +210,7 @@ fn execute_suite(
             .last()
             .map_or(Status::Failed, |result| result.status) as u32
     };
-    *handle.result.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(StoredSuite::new(result, children));
+    *handle.lock_result() = Some(StoredSuite::new(result, children));
     status
 }
 
@@ -240,10 +239,6 @@ pub unsafe extern "C" fn benchset_suite_result_v2(
     unsafe { copy_result_view(handle, out, size, |s| Some(s.view(&s.documented_views))) }
 }
 
-fn suite_entry<T>(entries: &[T], index: u64) -> Option<&T> {
-    usize::try_from(index).ok().and_then(|i| entries.get(i))
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn benchset_suite_result_at(
     handle: *const SuiteHandle,
@@ -251,7 +246,7 @@ pub unsafe extern "C" fn benchset_suite_result_at(
     out: *mut CResultV3,
     size: u32,
 ) -> i32 {
-    unsafe { copy_result_view(handle, out, size, |s| suite_entry(&s.views, index).copied()) }
+    unsafe { copy_result_view(handle, out, size, |s| entry_at(&s.views, index).copied()) }
 }
 
 #[no_mangle]
@@ -263,7 +258,7 @@ pub unsafe extern "C" fn benchset_suite_measurement_at(
 ) -> i32 {
     unsafe {
         copy_result_view(handle, out, size, |s| {
-            suite_entry(&s.children, index).map(|(_, measurement)| *measurement)
+            entry_at(&s.children, index).map(|(_, measurement)| *measurement)
         })
     }
 }
@@ -275,26 +270,11 @@ pub unsafe extern "C" fn benchset_suite_sample(
     sample_index: u64,
     out: *mut CSample,
 ) -> i32 {
-    if handle.is_null() || out.is_null() {
-        return 0;
+    unsafe {
+        copy_sample(handle, sample_index, out, |suite| {
+            entry_at(&suite.result.results, result_index)
+        })
     }
-    let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(sample) = stored
-        .as_ref()
-        .and_then(|s| s.result.results.get(result_index as usize))
-        .and_then(|r| r.samples.get(sample_index as usize))
-    else {
-        return 0;
-    };
-    let value = CSample {
-        elapsed_seconds: sample.elapsed_seconds,
-        duration_seconds: sample.duration_seconds,
-        iterations: sample.iterations,
-        iterations_per_second: sample.iterations_per_second,
-    };
-    unsafe { out.write(value) };
-    1
 }
 
 #[no_mangle]
@@ -305,10 +285,10 @@ pub unsafe extern "C" fn benchset_suite_reason(
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return ptr::null();
     };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = handle.lock_result();
     stored
         .as_ref()
-        .and_then(|s| s.children.get(index as usize))
+        .and_then(|s| entry_at(&s.children, index))
         .map_or(ptr::null(), |(reason, _)| reason.as_ptr())
 }
 

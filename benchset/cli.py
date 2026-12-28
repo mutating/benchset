@@ -133,10 +133,7 @@ def _duration_error(config: Settings, native: Optional[Native] = None) -> Option
         if native is None:
             auto = config.auto_options()
             native = Native(auto) if auto else Native()
-        else:
-            auto = native._auto
-        reason = native.duration_error(config.warmup, config.duration)
-        return native.auto_error(auto, cli=True) if auto and not reason else reason
+        return native.duration_error(config.warmup, config.duration)
     except Exception:  # noqa: BLE001 — Let the worker preserve the CLI failure boundary.
         # Execution reports loader errors as ordinary failed results.
         return None

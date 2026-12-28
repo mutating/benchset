@@ -1,3 +1,4 @@
+use super::tests::unchanged;
 use super::*;
 use crate::{Phase, Sample};
 use std::ffi::CStr;
@@ -80,18 +81,6 @@ unsafe fn v4(handle: *const Handle) -> CResultV4 {
         1
     );
     out.assume_init()
-}
-
-// Only inspect bytes initialized by write_bytes; no invalid pointer is dereferenced
-// and no padding of an initialized Rust value is read.
-unsafe fn unchanged<T>(invoke: impl FnOnce(*mut T) -> i32) {
-    let mut storage = MaybeUninit::<T>::uninit();
-    let bytes = storage.as_mut_ptr().cast::<u8>();
-    bytes.write_bytes(0xa5, size_of::<T>());
-    assert_eq!(invoke(storage.as_mut_ptr()), 0);
-    for index in 0..size_of::<T>() {
-        assert_eq!(bytes.add(index).read(), 0xa5, "output byte {index} changed");
-    }
 }
 
 macro_rules! offset {
@@ -938,15 +927,13 @@ fn metadata_inside_callback_and_reference_views_survive_all_handle_outcomes() {
     }
 }
 
+/// Poison the handle before a runner panic to verify that the extended getters
+/// can still read the failure and its reference metadata.
 #[test]
 fn extended_getter_recovers_poisoned_result_mutex() {
     unsafe {
         let h = Owned::new();
-        let poisoned = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let _guard = (*h.0).result.lock().unwrap();
-            panic!("poison result storage");
-        }));
-        assert!(poisoned.is_err());
+        (*h.0).poison_result();
         assert_eq!(
             execute_ffi(h.0, &config(), None, ptr::null_mut(), &mut |_, _, _, _| {
                 panic!("native runner failed")

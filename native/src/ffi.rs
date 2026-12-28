@@ -9,7 +9,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe, UnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 const ABI_VERSION: u32 = 1;
@@ -284,6 +284,10 @@ pub struct RunHandle<T> {
 pub type Handle = RunHandle<Stored>;
 
 impl<T> RunHandle<T> {
+    fn lock_result(&self) -> MutexGuard<'_, Option<T>> {
+        self.result.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn new(target: Option<AutoTarget>, cancellation: Cancellation) -> Self {
         Self {
             target,
@@ -533,7 +537,7 @@ fn execute(
     }
     let status = result.status as u32;
     let reason = CString::new(result.reason.replace('\0', " ")).expect("NUL bytes were replaced");
-    *handle.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stored {
+    *handle.lock_result() = Some(Stored {
         // Getters may run on another thread with different FP traps or rounding.
         measurement: measurement_view(&result, handle.target),
         result,
@@ -556,7 +560,7 @@ pub unsafe extern "C" fn benchset_result(handle: *const Handle, out: *mut CResul
         return 0;
     }
     let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = handle.lock_result();
     let result = match &*stored {
         Some(stored) => legacy_result(&stored.result),
         None => return 0,
@@ -594,7 +598,7 @@ pub unsafe extern "C" fn benchset_result_v2(
         return 0;
     }
     let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = handle.lock_result();
     let result = match &*stored {
         Some(stored) => extended_result(&stored.result),
         None => return 0,
@@ -673,7 +677,7 @@ unsafe fn copy_result_view<S, T>(
         return 0;
     }
     let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = handle.lock_result();
     let Some(result) = stored.as_ref().and_then(view) else {
         return 0;
     };
@@ -700,31 +704,35 @@ fn linked_result(result: &BenchmarkResult) -> CResultV3 {
     }
 }
 
+fn entry_at<T>(entries: &[T], index: u64) -> Option<&T> {
+    usize::try_from(index).ok().and_then(|i| entries.get(i))
+}
+
+unsafe fn copy_sample<S>(
+    handle: *const RunHandle<S>,
+    index: u64,
+    out: *mut CSample,
+    result: impl FnOnce(&S) -> Option<&BenchmarkResult>,
+) -> i32 {
+    let view = |stored: &S| {
+        let sample = entry_at(&result(stored)?.samples, index)?;
+        Some(CSample {
+            elapsed_seconds: sample.elapsed_seconds,
+            duration_seconds: sample.duration_seconds,
+            iterations: sample.iterations,
+            iterations_per_second: sample.iterations_per_second,
+        })
+    };
+    unsafe { copy_result_view(handle, out, std::mem::size_of::<CSample>() as u32, view) }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn benchset_sample(
     handle: *const Handle,
     index: u64,
     out: *mut CSample,
 ) -> i32 {
-    if handle.is_null() || out.is_null() {
-        return 0;
-    }
-    let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(sample) = stored
-        .as_ref()
-        .and_then(|stored| stored.result.samples.get(index as usize))
-    else {
-        return 0;
-    };
-    let value = CSample {
-        elapsed_seconds: sample.elapsed_seconds,
-        duration_seconds: sample.duration_seconds,
-        iterations: sample.iterations,
-        iterations_per_second: sample.iterations_per_second,
-    };
-    unsafe { out.write(value) };
-    1
+    unsafe { copy_sample(handle, index, out, |stored| Some(&stored.result)) }
 }
 
 #[no_mangle]
@@ -733,7 +741,7 @@ pub unsafe extern "C" fn benchset_reason(handle: *const Handle) -> *const c_char
         return ptr::null();
     }
     let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = handle.lock_result();
     match &*stored {
         Some(stored) => stored.reason.as_ptr(),
         None => ptr::null(),

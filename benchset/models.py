@@ -276,7 +276,7 @@ def _adapt_result_row(schema: Mapping[str, 'Union[Field[object], _ClientArgument
     ordered = fixed and exported and any(
         columns == tuple(name for name in layout if name in kwargs) for layout in _RESULT_EXPORTS
     )
-    ambiguous = fixed and duration and (not exported or columns == tuple(sorted(columns)))
+    ambiguous = fixed and not ordered and duration and (not exported or columns == tuple(sorted(columns)))
     for name in _MEASUREMENT_FIELDS:
         member = schema.get(name)
         if name not in kwargs:
@@ -1565,6 +1565,19 @@ class _ReplayInitializer:
     def __init__(self, initializer: object) -> None:
         self._initializer = initializer
 
+    def for_inspection(self, owner: type, parents: Iterator[type]) -> object:
+        """Find the constructor without evaluating its annotations or bypassing client descriptors."""
+        if type(owner) is not _TYPE:
+            hook = _class_member(_class_mro(type(owner)), '__init__')
+            if hook is not _TYPE_ATTRIBUTES['__init__'] and type(hook) is not _FUNCTION:
+                return _CLASS_GETATTRIBUTE(owner, '__init__')
+        # Each inherited adapter points to the next constructor in the MRO.
+        initializer: object = self
+        while type(initializer) is _ReplayInitializer:
+            target = initializer._initializer
+            initializer = _class_member(parents, '__init__') if target is None else target
+        return initializer if type(initializer) is _FUNCTION else _CLASS_GETATTRIBUTE(owner, '__init__')
+
     def __get__(self, snapshot: Optional['_DocumentedSnapshot'], owner: type) -> object:
         initializer = self._initializer
         inherited = initializer is None
@@ -2090,12 +2103,14 @@ class _DocumentedSnapshot:
             __class__._prepare_snapshot_type(cls)
             inherited = getattr(super(), '__get_pydantic_core_schema__', None)
             schema = handler(source) if inherited is None else inherited(source, handler)
+            if not issubclass(cls, BenchmarkResult):
+                return schema
             # Keep client validators outside the decoder, including their refs.
             wrappers = []
             while type(schema) is dict and schema.get('type') in ('function-after', 'function-wrap'):
                 wrappers.append(schema)
                 schema = schema['schema']
-            if issubclass(cls, BenchmarkResult) and type(schema) is dict and schema.get('type') == 'dataclass':
+            if type(schema) is dict and schema.get('type') == 'dataclass':
                 if cls is not BenchmarkResult:
                     # Export measurement inputs even when a client replaced
                     # the field's value in its own constructor or post-init.
@@ -2164,12 +2179,13 @@ class _DocumentedSnapshot:
 
         @staticmethod
         def _prepare_instance(snapshot_type, snapshot, args, kwargs):
-            # A consumer allocator can pass only the class to super().__new__.
             model = type(snapshot)
-            needs_replay = 'docs' in kwargs or (
-                snapshot_type is not Progress and snapshot_type is not BenchmarkResult
-                and _allocator_replay_requested(snapshot_type)
-            )
+            # Both stock constructors handle docs directly, unless a caller replaced them.
+            stock = snapshot_type is Progress or snapshot_type is BenchmarkResult
+            if stock and model is snapshot_type and _has_docs_parameter(_class_namespace(model).get('__init__')):
+                return
+            # A consumer allocator can pass only the class to super().__new__.
+            needs_replay = 'docs' in kwargs or (not stock and _allocator_replay_requested(snapshot_type))
             # A custom __init__ can forward to a generated parent via super().
             # Adapt that initializer directly so the wrapper retains its own arguments.
             generated = __class__._has_generated_initializer(
@@ -2223,9 +2239,10 @@ class _DocumentedSnapshot:
 
         @staticmethod
         def _has_generated_initializer(model: type, *, no_arguments: bool) -> bool:
-            initializer = _class_member(_class_mro(model), '__init__')
+            hierarchy = iter(_class_mro(model))
+            initializer = _class_member(hierarchy, '__init__')
             if type(initializer) is _ReplayInitializer:
-                initializer = _CLASS_GETATTRIBUTE(model, '__init__')
+                initializer = initializer.for_inspection(model, hierarchy)
             generated = _generated_initializer(initializer)
             if generated is None:
                 return False
@@ -2750,10 +2767,6 @@ def _accept_serialized_docs(initializer: _Initializer) -> _Initializer:
 
 _result_fields = cast(Mapping[str, 'Field[object]'], BenchmarkResult.__dataclass_fields__)
 _initialize_result = cast('_ResultInitializer', BenchmarkResult.__init__)
-_RESULT_SIGNATURE = signature(_initialize_result)
-_result_arguments = tuple(_RESULT_SIGNATURE.parameters)[2:]
-_unit_position = _result_arguments.index('unit')
-_reference_run_position = _result_arguments.index('reference_run')
 
 
 @wraps(_initialize_result)
@@ -2814,9 +2827,11 @@ class _MeasurementDefault:
         return None
 
 
-_init_result.__signature__ = _RESULT_SIGNATURE  # type: ignore[attr-defined]
 BenchmarkResult.__init__ = _accept_serialized_docs(_init_result)  # type: ignore[method-assign]
 Progress.__init__ = _accept_serialized_docs(Progress.__init__)  # type: ignore[method-assign]
+_result_arguments = tuple(signature(_init_result).parameters)[2:]
+_unit_position = _result_arguments.index('unit')
+_reference_run_position = _result_arguments.index('reference_run')
 # Leave the inherited lookup in place, with the default recorded in the dataclass schema.
 _CLASS_SETATTR(cast(type, _CatalogDocsField), 'descriptor', _class_namespace(_DocumentedSnapshot)['docs'])
 _CLASS_SETATTR(cast(type, _CatalogDocsField), 'origins', (Progress, BenchmarkResult))

@@ -95,12 +95,56 @@ use crate::{Phase, Sample};
 use std::ffi::CStr;
 use std::mem::{size_of, MaybeUninit};
 
+/// Only inspect bytes initialized by write_bytes; no invalid pointer is dereferenced
+/// and no padding of an initialized Rust value is read.
+pub(super) unsafe fn unchanged<T>(invoke: impl FnOnce(*mut T) -> i32) {
+    let mut storage = MaybeUninit::<T>::uninit();
+    let out = storage.as_mut_ptr();
+    let bytes = out.cast::<u8>();
+    bytes.write_bytes(0xa5, size_of::<T>());
+    assert_eq!(invoke(out), 0);
+    for index in 0..size_of::<T>() {
+        assert_eq!(bytes.add(index).read(), 0xa5, "output byte {index} changed");
+    }
+}
+
+impl<T> RunHandle<T> {
+    /// Panic while holding the result lock so getters must recover the stored value.
+    pub(super) fn poison_result(&self) {
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = self.result.lock().unwrap();
+            panic!("poison result storage");
+        }));
+        assert!(caught.is_err() && self.result.is_poisoned());
+    }
+}
+
+/// Start each successful read with invalid values so an unwritten field cannot
+/// inherit a plausible zero or the result of the previous call.
+#[track_caller]
+pub(super) fn read_measurement(get: impl FnOnce(*mut CMeasurement, u32) -> i32) -> CMeasurement {
+    let mut view = CMeasurement {
+        mode: u32::MAX,
+        target_met: u32::MAX,
+        measurement_seconds: f64::NAN,
+        max_deviation_percent: f64::NAN,
+        confidence_percent: f64::NAN,
+    };
+    assert_eq!(get(&mut view, size_of::<CMeasurement>() as u32), 1);
+    view
+}
+
 struct Owned(*mut Handle);
 impl Owned {
     fn new() -> Self {
         let value = benchset_create();
         assert!(!value.is_null());
         Self(value)
+    }
+
+    #[track_caller]
+    unsafe fn measurement(&self) -> CMeasurement {
+        read_measurement(|out, size| benchset_measurement(self.0, out, size))
     }
 }
 impl Drop for Owned {
@@ -142,10 +186,9 @@ unsafe fn result(handle: *const Handle) -> CResult {
     out.assume_init()
 }
 unsafe fn reason(handle: *const Handle) -> String {
-    CStr::from_ptr(benchset_reason(handle))
-        .to_str()
-        .unwrap()
-        .into()
+    let reason = benchset_reason(handle);
+    assert!(!reason.is_null());
+    CStr::from_ptr(reason).to_str().unwrap().into()
 }
 
 #[test]
@@ -517,11 +560,7 @@ fn panic_boundary_create_and_poison_recovery() {
     assert!(create_handle::<Handle>(|| panic!("constructor fault")).is_null());
     unsafe {
         let h = Owned::new();
-        let poisoned = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let _guard = (*h.0).result.lock().unwrap();
-            panic!("poison");
-        }));
-        assert!(poisoned.is_err());
+        (*h.0).poison_result();
         let config = Config {
             benchmark: Benchmark::MultiCore as u32,
             warmup_seconds: -0.0,
@@ -556,6 +595,8 @@ fn panic_boundary_create_and_poison_recovery() {
     }
 }
 
+/// Publish synthetic results to check exact C field and sample transport.
+/// A 64-bit sample index must never alias the first sample on 32-bit targets.
 #[test]
 fn complete_result_mapping_unicode_nul_and_large_unsigned_fields() {
     unsafe {
@@ -628,6 +669,7 @@ fn complete_result_mapping_unicode_nul_and_large_unsigned_fields() {
                     (1, u32::from(variation.is_some()), 2)
                 );
                 assert_eq!(reason(h.0), "проверка reason");
+                unchanged(|out| benchset_sample(h.0, 1_u64 << 32, out));
                 for (index, expected) in [
                     (1.0, 1.0, u64::MAX, 42.123456789012345),
                     (4.0, 3.0, 7, 123.98765432109876),
@@ -671,7 +713,6 @@ fn automatic_handles_keep_the_original_config_layout_and_add_result_metadata() {
         assert_eq!(super::config::benchset_auto_error(target), 0);
         target.confidence_percent = 91.25;
         target.max_deviation_percent = 3.75;
-        let mut out = MaybeUninit::<CMeasurement>::uninit();
         let size = size_of::<CMeasurement>() as u32;
         for auto in [true, false] {
             let h = if auto {
@@ -679,12 +720,11 @@ fn automatic_handles_keep_the_original_config_layout_and_add_result_metadata() {
             } else {
                 Owned::new()
             };
-            assert_eq!(benchset_measurement(h.0, out.as_mut_ptr(), size), 0);
+            unchanged(|out| benchset_measurement(h.0, out, size));
             c.measurement_seconds = 0.05;
             assert_eq!(benchset_run(h.0, &c, None, ptr::null_mut()), 0);
-            assert_eq!(benchset_measurement(h.0, out.as_mut_ptr(), size - 1), 0);
-            assert_eq!(benchset_measurement(h.0, out.as_mut_ptr(), size), 1);
-            let view = out.assume_init_ref();
+            unchanged(|out| benchset_measurement(h.0, out, size - 1));
+            let view = h.measurement();
             assert_eq!(view.mode, u32::from(auto));
             assert_eq!(view.measurement_seconds, 0.05);
             assert_eq!(view.target_met, 0);
@@ -698,12 +738,8 @@ fn automatic_handles_keep_the_original_config_layout_and_add_result_metadata() {
             benchset_run(handle.0, &c, None, ptr::null_mut()),
             Status::Cancelled as u32
         );
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = (*handle.0).result.lock().unwrap();
-            panic!("controlled measurement mutex poison");
-        }));
-        assert_eq!(benchset_measurement(handle.0, out.as_mut_ptr(), size), 1);
-        assert_eq!(out.assume_init_ref().measurement_seconds, 0.0);
+        (*handle.0).poison_result();
+        assert_eq!(handle.measurement().measurement_seconds, 0.0);
     }
 }
 
@@ -759,12 +795,7 @@ fn invalid_auto_target_preserves_the_requested_window() {
             reason(h.0),
             "confidence_percent must be finite and strictly between 0 and 100"
         );
-        let mut out = MaybeUninit::<CMeasurement>::uninit();
-        assert_eq!(
-            benchset_measurement(h.0, out.as_mut_ptr(), size_of::<CMeasurement>() as u32),
-            1
-        );
-        let view = out.assume_init_ref();
+        let view = h.measurement();
         assert_eq!(view.mode, 1);
         assert_eq!(view.measurement_seconds, 0.1);
         assert_eq!(view.confidence_percent, 100.0);

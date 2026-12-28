@@ -1,4 +1,5 @@
 use super::*;
+use crate::ffi::tests::{read_measurement, unchanged};
 use crate::{tests::TEST_LOCK, Phase};
 use std::ffi::CStr;
 use std::mem::{size_of, MaybeUninit};
@@ -8,13 +9,7 @@ pub(super) struct Suite(pub(super) *mut SuiteHandle);
 impl Suite {
     #[track_caller]
     pub(super) unsafe fn measurement_at(&self, index: u64) -> CMeasurement {
-        let mut out = MaybeUninit::uninit();
-        let size = size_of::<CMeasurement>() as u32;
-        assert_eq!(
-            benchset_suite_measurement_at(self.0, index, out.as_mut_ptr(), size),
-            1
-        );
-        out.assume_init()
+        read_measurement(|out, size| benchset_suite_measurement_at(self.0, index, out, size))
     }
 }
 
@@ -94,10 +89,7 @@ fn nulls_unavailable_outputs_and_invalid_configs() {
         );
         let h = Suite(benchset_suite_create());
         let ownership = std::sync::Arc::downgrade(&(*h.0).cancellation.0);
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = (*h.0).result.lock().unwrap();
-            panic!("controlled suite mutex poison");
-        }));
+        (*h.0).poison_result();
         let mut out = CSuiteResult {
             results: ptr::null(),
             result_count: 123,
@@ -531,16 +523,7 @@ fn suite_getters_preserve_zero_aggregate_and_indexed_samples() {
             (u64::MAX, 0),
             (0, u64::MAX),
         ] {
-            let mut output = MaybeUninit::<CSample>::uninit();
-            ptr::write_bytes(output.as_mut_ptr().cast::<u8>(), 0xa5, size_of::<CSample>());
-            assert_eq!(
-                benchset_suite_sample(h.0, result_index, sample_index, output.as_mut_ptr()),
-                0
-            );
-            assert_eq!(
-                std::slice::from_raw_parts(output.as_ptr().cast::<u8>(), size_of::<CSample>()),
-                &[0xa5; size_of::<CSample>()]
-            );
+            unchanged(|out| benchset_suite_sample(h.0, result_index, sample_index, out));
         }
     }
 }
@@ -555,25 +538,12 @@ fn automatic_suite_publishes_each_measurement_with_exact_size_checks() {
         let mut c = config();
         c.warmup_seconds = 0.0;
         c.measurement_seconds = 0.1;
-        let mut out = MaybeUninit::<CMeasurement>::uninit();
         let size = size_of::<CMeasurement>() as u32;
-        assert_eq!(
-            benchset_suite_measurement_at(suite.0, 0, out.as_mut_ptr(), size),
-            0
-        );
+        unchanged(|out| benchset_suite_measurement_at(suite.0, 0, out, size));
         assert_eq!(benchset_run_all(suite.0, &c, None, ptr::null_mut()), 0);
-        assert_eq!(
-            benchset_suite_measurement_at(suite.0, 0, out.as_mut_ptr(), size - 1),
-            0
-        );
-        assert_eq!(
-            benchset_suite_measurement_at(suite.0, 2, out.as_mut_ptr(), size),
-            0
-        );
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = (*suite.0).result.lock().unwrap();
-            panic!("controlled measurement mutex poison");
-        }));
+        unchanged(|out| benchset_suite_measurement_at(suite.0, 0, out, size - 1));
+        unchanged(|out| benchset_suite_measurement_at(suite.0, 2, out, size));
+        (*suite.0).poison_result();
         for index in 0..2 {
             let view = suite.measurement_at(index);
             assert_eq!((view.mode, view.target_met), (1, 0));
@@ -615,7 +585,7 @@ fn automatic_suite_failure_keeps_its_policy() {
     }
 }
 
-/// A 64-bit index must not wrap to the first child on a 32-bit host.
+/// A 64-bit index must not return the first child's reason or measurement on a 32-bit host.
 /// A missing config creates one failed result without spawning workers,
 /// so the same test runs under wasm32-wasip1 and on native targets.
 #[test]
@@ -627,12 +597,9 @@ fn large_measurement_index_cannot_overwrite_output() {
             Status::Failed as u32
         );
         let size = size_of::<CMeasurement>() as u32;
-        let mut view = suite.measurement_at(0);
-        view.mode = 789;
-        assert_eq!(
-            benchset_suite_measurement_at(suite.0, 1_u64 << 32, &mut view, size),
-            0
-        );
-        assert_eq!(view.mode, 789);
+        assert_eq!(suite.measurement_at(0).mode, 1);
+        assert!(!benchset_suite_reason(suite.0, 0).is_null());
+        assert!(benchset_suite_reason(suite.0, 1_u64 << 32).is_null());
+        unchanged(|out| benchset_suite_measurement_at(suite.0, 1_u64 << 32, out, size));
     }
 }

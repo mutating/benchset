@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from functools import lru_cache
+from operator import attrgetter
 from typing import Callable, List, Optional
 
 import pytest
@@ -18,6 +19,14 @@ from benchset import (
     ReferenceRun,
     SuiteResult,
 )
+
+# The 0.0.13 positional contract must stay independent of the current dataclass layout.
+LEGACY_RESULT_FIELDS = (
+    'benchmark', 'version', 'status', 'reason', 'score', 'unit', 'workers', 'warmup_seconds',
+    'measurement_seconds', 'elapsed_seconds', 'iterations', 'checksum', 'samples', 'variation_percent',
+    'unstable', 'pi_equivalent', 'reference_machine', 'reference_run',
+)
+legacy_result_args = attrgetter(*LEGACY_RESULT_FIELDS)
 
 
 @lru_cache(maxsize=1)

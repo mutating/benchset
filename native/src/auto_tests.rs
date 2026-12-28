@@ -304,6 +304,7 @@ fn open_ended_runs_remain_cancellable_and_do_not_report_infinite_durations() {
 
 /// Use a loose target for a real early stop. Check the denominator, samples and
 /// terminal event against each other and ensure the shared token remains reusable.
+/// A slow measurement callback at the accepted sample would delay shutdown.
 #[test]
 fn precision_stop_completes_without_cancelling_or_charging_the_memory_deadline() {
     let _serial = TEST_LOCK.lock().unwrap();
@@ -341,6 +342,10 @@ fn precision_stop_completes_without_cancelling_or_charging_the_memory_deadline()
     assert_eq!(terminal.phase, Phase::Completed);
     assert_eq!(terminal.phase_elapsed_seconds, result.elapsed_seconds);
     assert_eq!(terminal.fraction, 1.0);
+    assert!(progress
+        .iter()
+        .filter(|p| p.phase == Phase::Measurement)
+        .all(|p| p.phase_elapsed_seconds < result.elapsed_seconds));
 }
 
 /// Freeze a precise five-second observation before simulating a worker that

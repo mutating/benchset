@@ -43,20 +43,23 @@ def test_constructed_memory_results_default_to_their_unit_and_calibration(benchm
 
 
 def test_constructed_memory_results_preserve_explicit_keyword_and_positional_metadata() -> None:
+    """Keep explicit memory metadata and supply defaults only for omitted arguments.
+
+    Replay every prefix of the old positional record. This brackets both
+    metadata positions independently of the current constructor signature.
+    """
     explicit = BenchmarkResult('memory_latency', unit='iterations/s', reference_run=PI_REFERENCE_RUN)
     assert explicit.unit == 'iterations/s'
     assert explicit.reference_run is PI_REFERENCE_RUN
 
-    partial = BenchmarkResult('memory_latency', 'test', 'completed', None, 42.0, 'iterations/s')
-    assert partial.unit == 'iterations/s'
-    assert partial.reference_run is PI_MEMORY_REFERENCE_RUN
-
-    positional = BenchmarkResult(
+    args: List[Any] = [
         'memory_latency', 'test', 'completed', None, 42.0, 'iterations/s', 1,
         0.0, 1.0, 1.0, 100, 0, (), None, False, 1.0, PI_REFERENCE_MACHINE, PI_REFERENCE_RUN,
-    )
-    assert positional.unit == 'iterations/s'
-    assert positional.reference_run is PI_REFERENCE_RUN
+    ]
+    for count in range(1, len(args) + 1):
+        result = BenchmarkResult(*args[:count])
+        assert result.unit == ('iterations/s' if count >= 6 else 'ns/access')
+        assert result.reference_run is (PI_REFERENCE_RUN if count == 18 else PI_MEMORY_REFERENCE_RUN)
 
 
 def test_frozen_dataclass_subclass_accepts_explicit_calibration() -> None:
@@ -286,6 +289,7 @@ def test_slotted_dataclass_subclass_can_defer_benchmark_assignment() -> None:
 
 
 def test_result_constructor_keeps_dataclass_introspection_and_pickle_support() -> None:
+    """Only the public wrapper adds docs. Readers unwrapping it must still see the full measurement signature."""
     original = tuple(signature(unwrap(BenchmarkResult.__init__)).parameters.values())[1:]
     public = signature(BenchmarkResult).parameters
     assert tuple(public.values())[:-1] == original

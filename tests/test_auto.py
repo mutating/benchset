@@ -14,7 +14,6 @@ from dataclasses import (
     asdict,
     dataclass,
     field,
-    fields,
     make_dataclass,
     replace,
 )
@@ -42,6 +41,7 @@ from benchset import (
     run_all,
 )
 from benchset._native import CSuiteResult, Native, _Auto
+from tests.helpers import LEGACY_RESULT_FIELDS, legacy_result_args
 
 
 def test_fixed_mode_keeps_requested_duration_separate_from_elapsed() -> None:
@@ -54,6 +54,28 @@ def test_fixed_mode_keeps_requested_duration_separate_from_elapsed() -> None:
     assert replace(result, measurement_seconds=3).mode == 3
     assert run('bad').mode == 60
     assert BenchmarkResult('single_core', measurement_seconds=1.25).mode == 1.25
+
+
+def test_snapshot_constructors_skip_discovery_only_when_they_accept_docs() -> None:
+    """Stock snapshots already handle docs, so creating or copying them needs no search for a generated initializer.
+
+    Reject that search on the ordinary path, then replace the result constructor
+    with one lacking docs to check that a forwarded row still gets adapted.
+    """
+    docs = {'EN': 'custom'}
+    with patch('benchset.models._generated_initializer', side_effect=AssertionError('unnecessary lookup')):
+        result = BenchmarkResult('single_core', mode='auto')
+        progress = Progress('single_core', 'measurement', 1, 0., 0., 1., 0)
+        assert replace(result).mode == 'auto'
+        assert Progress(**asdict(progress)).docs == progress.docs
+
+    original = BenchmarkResult.__init__
+
+    def custom(self: BenchmarkResult, benchmark: str) -> None:
+        original(self, benchmark)
+
+    with patch.object(BenchmarkResult, '__init__', custom):
+        assert BenchmarkResult('single_core', docs=docs).docs == docs
 
 
 def test_fixed_handle_needs_no_auto_buffer_and_keeps_its_mode() -> None:
@@ -105,12 +127,15 @@ class _InheritedResult(BenchmarkResult):
 
 @pytest.mark.parametrize('model', [BenchmarkResult, _TaggedResult, _InheritedResult])
 def test_replace_can_switch_policy(model: Type[BenchmarkResult]) -> None:
-    """Switch modes on base and derived records, clearing automatic settings on return to a fixed duration."""
+    """Switch modes without retaining targets or a verdict. Subclass equality can omit these fields."""
     fixed = model('single_core', measurement_seconds=20)
-    automatic = replace(fixed, mode='auto', confidence_percent=99, max_deviation_percent=3)
-    assert (automatic.mode, automatic.confidence_percent, automatic.max_deviation_percent) == ('auto', 99, 3)
-    assert replace(automatic, mode=30, measurement_seconds=30) == replace(fixed, measurement_seconds=30)
-    assert replace(fixed, measurement_seconds=30).mode == 30
+    automatic = replace(fixed, mode='auto', confidence_percent=99, max_deviation_percent=3, target_met=True)
+    assert (automatic.mode, automatic.confidence_percent, automatic.max_deviation_percent, automatic.target_met) == ('auto', 99, 3, True)
+    expected = replace(fixed, measurement_seconds=30)
+    switched = replace(automatic, mode=30, measurement_seconds=30)
+    assert switched == expected
+    assert switched.mode == expected.mode == 30
+    assert switched.max_deviation_percent is switched.confidence_percent is switched.target_met is None
 
 
 @pytest.mark.parametrize('name', [*BENCHMARKS, *MEMORY_BENCHMARKS])
@@ -167,6 +192,21 @@ def test_automatic_settings_are_retained_even_when_cancelled(unlimited: bool) ->
     assert result.status == 'cancelled'
     assert result.target_met is result.score is result.pi_equivalent is None
     assert runner.run('single_core', warmup_seconds=0, measurement_seconds=.1).success
+
+
+def test_unlimited_suite_keeps_cancellation_when_validating_the_child() -> None:
+    """Cancel the public suite via its runner so child validation sees a normal cancellation.
+
+    An unlimited window uses zero in the native configuration. Checking it
+    as a fixed duration would replace the cancelled child with a failure.
+    """
+    runner = BenchmarkRunner()
+    with patch.object(api, 'BenchmarkRunner', return_value=runner):
+        suite = run_all(measurement_seconds='auto', max_measurement_seconds=None,
+                        on_progress=lambda _: runner.cancel())
+    child, = suite.results
+    assert (child.status, child.mode, child.measurement_seconds) == ('cancelled', 'auto', 0)
+    assert child.target_met is None
 
 
 def test_auto_suite_uses_a_fresh_window_for_each_child_and_preserves_aggregation() -> None:
@@ -297,13 +337,21 @@ def test_auto_getter_failure_is_reported_with_the_requested_settings(
     ('--max-duration', '0'), ('--max-duration', 'inf'),
     ('--confidence-percent', '100'), ('--confidence-percent', 'oops'),
     ('--max-deviation-percent', '101'), ('--max-deviation-percent', 'nan'),
+    ('--warmup', '-1'),
 ])
 def test_cli_rejects_invalid_automatic_settings(option: str, value: str, capsys: pytest.CaptureFixture[str]) -> None:
-    """Reject each invalid CLI value at the option boundary so users know which setting stopped the run."""
-    assert cli.main(['--duration=auto', option, value]) == 2
+    """Parsing alone and running must report the same invalid option, with warmup taking precedence over the limit."""
+    args = ['--duration=auto', option, value]
+    if option == '--warmup':
+        args.append('--max-duration=0')
+    assert cli.main(args) == 2
     output = capsys.readouterr()
     assert not output.out
     assert option in output.err.split('error:')[-1]
+    with pytest.raises(SystemExit) as exit_status:
+        cli.settings(args)
+    assert exit_status.value.code == 2
+    assert capsys.readouterr() == output
 
 
 def test_auto_cli_selection_and_unlimited_progress(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -375,24 +423,34 @@ raise SystemExit(status)
     assert f'{label:<27}: 0.05' in child.stdout
 
 
+def _report_fields(report: str) -> Dict[str, str]:
+    """Read the key-value rows of a single report before its sample table."""
+    rows = report.partition('Samples:')[0].splitlines()
+    return {key.rstrip(): value for key, value in (row.split(' : ', 1) for row in rows)}
+
+
 @pytest.mark.parametrize('benchmark', ['single_core', 'all'])
 def test_auto_cli_renders_precision_and_actual_time(benchmark: str, capsys: pytest.CaptureFixture[str]) -> None:
-    """Run both CLI paths with precise decimals so rounding cannot turn a valid confidence level into 100 percent."""
+    """Check each CLI report separately so later rows cannot hide missing fields or rounded confidence values."""
     assert cli.main(['--bench', benchmark, '--duration=auto', '--max-duration=.102345678',
                      '--max-deviation-percent=2.12345678', '--confidence-percent', '99.9999991']) == 0
     output = capsys.readouterr()
     assert not output.err
-    fields = {key.strip(): value.strip() for key, value in (
-        line.split(' : ', 1) for line in output.out.splitlines() if ' : ' in line
-    )}
-    assert fields['Mode'] == 'auto'
-    assert fields['Measurement limit seconds'] == '0.102345678'
-    assert float(fields['Actual measurement seconds']) >= .1
-    assert fields['Warmup seconds'] == '0'
-    assert fields['Max deviation percent'] == '2.12345678'
-    assert fields['Confidence percent'] == '99.9999991'
-    assert fields['Target met'] == 'False'
-    assert ('Full Pi equivalent' in fields) == (benchmark == 'all')
+    reports = output.out.rstrip('\n').split('\n\n')
+    names = BENCHMARKS if benchmark == 'all' else (benchmark,)
+    if benchmark == 'all':
+        assert reports.pop().startswith('Full Pi equivalent : ')
+    assert len(reports) == len(names)
+    for name, report in zip(names, reports):
+        fields = _report_fields(report)
+        assert fields['Benchmark'] == name
+        assert fields['Mode'] == 'auto'
+        assert fields['Measurement limit seconds'] == '0.102345678'
+        assert float(fields['Actual measurement seconds']) >= .1
+        assert fields['Warmup seconds'] == '0'
+        assert fields['Max deviation percent'] == '2.12345678'
+        assert fields['Confidence percent'] == '99.9999991'
+        assert fields['Target met'] == 'False'
 
 
 def test_pre_auto_archives_derive_mode_from_the_stored_measurement() -> None:
@@ -420,20 +478,27 @@ def test_manual_auto_result_has_renderable_defaults() -> None:
 
 
 def test_mixed_reentry_does_not_switch_the_active_handles_policy() -> None:
-    """Attempt a nested fixed run during an automatic callback. A busy runner must keep the two policies separate."""
+    """A nested fixed run must validate its own duration before reporting a busy automatic runner.
+
+    Try both lengths inside the same callback. A borrowed auto validator
+    would accept zero as its unlimited sentinel and hide the input error.
+    """
     runner = BenchmarkRunner()
     nested: List[BenchmarkResult] = []
 
     def progress(_value: Progress) -> None:
         if not nested:
-            nested.append(runner.run('multi_core', warmup_seconds=0, measurement_seconds=.1))
+            for duration in (0., .1):
+                nested.append(runner.run('multi_core', warmup_seconds=0, measurement_seconds=duration))
 
     result = runner.run('single_core', measurement_seconds='auto', max_measurement_seconds=.1, on_progress=progress)
     assert result.mode == 'auto'
     assert result.success
-    assert nested[0].reason == 'this runner is already running'
-    assert nested[0].mode == .1
-    assert nested[0].confidence_percent is None
+    invalid, busy = nested
+    assert invalid.reason == 'measurement_seconds must be finite and positive'
+    assert busy.reason == 'this runner is already running'
+    assert (invalid.mode, busy.mode) == (0., .1)
+    assert invalid.confidence_percent is busy.confidence_percent is None
 
 
 if sys.version_info >= (3, 10):
@@ -460,10 +525,10 @@ def test_pre_auto_slotted_archive_keeps_consumer_fields(monkeypatch: pytest.Monk
     """
     model = _OwnDocsResult if own_docs else _OldResult
     item = model('single_core', measurement_seconds=7.25, tag='old')
-    new_fields = {'mode', 'max_deviation_percent', 'confidence_percent', 'target_met'}
-    if not own_docs:
-        new_fields.add('docs')
-    archived = [getattr(item, member.name) for member in fields(item) if member.name not in new_fields]
+    archived = list(legacy_result_args(item))
+    if own_docs:
+        archived.append(item.docs)
+    archived.append(item.tag)
     with monkeypatch.context() as patch:
         patch.setattr(model, '__getstate__', lambda _snapshot: archived)
         patch.setattr(model, '__reduce_ex__', object.__reduce_ex__)
@@ -486,8 +551,9 @@ def test_client_field_positions_and_defaults_survive_policy_name_collisions() ->
                                       ('cycles', int, 2), ('target_met', bool, True)],
                            bases=(BenchmarkResult,), frozen=True)
     legacy = BenchmarkResult('single_core', measurement_seconds=7.25)
-    arguments = [getattr(legacy, f.name) for f in fields(legacy)][:18]
+    arguments = legacy_result_args(legacy)
     snapshot = model(*arguments, 3, 9, 8, False)
+    assert legacy_result_args(snapshot) == arguments
     assert (snapshot.sequence, snapshot.mode, snapshot.cycles, snapshot.target_met) == (3, 9, 8, False)
     assert replace(snapshot, mode=12).mode == 12
     assert model('single_core').target_met is True
@@ -596,7 +662,6 @@ def test_replace_preserves_the_legacy_constructor_contract(decorated: bool) -> N
     Record the actual keyword names rather than duplicating an 18-parameter
     signature. Exercise both an ordinary subclass and a decorated one.
     """
-    legacy = {f.name for f in fields(BenchmarkResult)[:18]}
     calls = []
 
     def init(self: BenchmarkResult, **values: Any) -> None:
@@ -608,7 +673,7 @@ def test_replace_preserves_the_legacy_constructor_contract(decorated: bool) -> N
         model = dataclass(frozen=True)(model)
     original = model(benchmark='single_core', measurement_seconds=3)
     clone = replace(original, reason='saved')
-    assert calls[-1] == legacy
+    assert calls[-1] == set(LEGACY_RESULT_FIELDS)
     assert clone.reason == 'saved'
     assert clone.mode == 3
 
@@ -629,7 +694,7 @@ def test_legacy_pickle_can_be_the_first_use_of_a_slotted_client(
     model.__module__ = __name__
     monkeypatch.setattr(sys.modules[__name__], model.__name__, model, raising=False)
     fixed = BenchmarkResult('single_core', measurement_seconds=3.6)
-    state = [getattr(fixed, member.name) for member in fields(fixed)[:18]] + ['archived', 'saved']
+    state = [*legacy_result_args(fixed), 'archived', 'saved']
 
     class Archive:
         def __reduce__(self) -> Any:
@@ -665,8 +730,9 @@ def test_second_generation_client_keeps_field_positions() -> None:
     parent = make_dataclass('Parent', [('tag', str, 'default')], bases=(BenchmarkResult,), frozen=True)
     model = make_dataclass('Grandchild', [('batch', int, 1), ('mode', int, 7)], bases=(parent,), frozen=True)
     original = BenchmarkResult('single_core')
-    legacy = [getattr(original, f.name) for f in fields(original)[:18]]
+    legacy = legacy_result_args(original)
     client = model(*legacy, 'tag', 8, 9)
+    assert legacy_result_args(client) == legacy
     assert (client.tag, client.batch, client.mode) == ('tag', 8, 9)
 
 
@@ -839,7 +905,7 @@ def test_cli_does_not_read_client_owned_auto_columns(kind: str, name: str) -> No
     original = BenchmarkResult('single_core', mode='auto', max_deviation_percent=4, confidence_percent=96, target_met=False)
     stream = io.StringIO()
     cli.render(model(**vars(original)), stream)
-    values = {k.strip(): v for line in stream.getvalue().splitlines() if ' : ' in line for k, v in [line.split(' : ', 1)]}
+    values = _report_fields(stream.getvalue())
     assert values['Mode'] == 'auto'
     expected = {'target_met': 'False', 'max_deviation_percent': '4', 'confidence_percent': '96'}
     expected[name] = '—'

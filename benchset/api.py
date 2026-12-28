@@ -254,10 +254,8 @@ class BenchmarkRunner:
                         # Caller operators preceded runner ownership before native validation.
                         self._active = None
                 benchmark_id, reason = caller_operation(
-                    lambda: native.validate_benchmark(
-                        name, warmup_seconds, DEFAULT_AUTO_MAX_SECONDS if auto else measurement_seconds,
-                        wrap_host=type(name) is not str,
-                    ),
+                    lambda: native.validate_benchmark(name, warmup_seconds, measurement_seconds,
+                                                      wrap_host=type(name) is not str),
                 )
                 benchmark_rejected = benchmark_id not in BENCHMARK_NAMES
                 result_name = _result_name(name, benchmark_id)

@@ -984,37 +984,39 @@ fn final_sample_repairs_snapshot_after_worker_finish() {
     }
 }
 
-/// Use synthetic clock offsets to pin the fixed warmup, sampling and end boundaries,
-/// including the last nanosecond before each transition.
+/// Pin both phase boundaries to synthetic clock offsets, including the
+/// final nanosecond. Without a deadline even a late sample stays eligible.
 #[test]
 fn timing_uses_half_open_phases_and_periodic_measurement_samples() {
     let start = Instant::now();
-    let times = Timing {
-        start,
-        warm_end: start + Duration::from_secs(1),
-        end: Some(start + Duration::from_secs(5)),
-    };
+    let warmup = Duration::from_secs(1);
+    let times = Timing::new(start, warmup, Some(Duration::from_secs(4))).unwrap();
+    assert_eq!(times.start, start);
+    assert_eq!(times.warm_end, start + warmup);
+    assert_eq!(times.end, Some(start + Duration::from_secs(5)));
     assert!(times.is_warmup(times.warm_end - Duration::from_nanos(1)));
     assert!(!times.is_warmup(times.warm_end));
     assert!(!times.is_warmup(times.end.unwrap()));
-    assert!(!Timing {
-        warm_end: start,
-        ..times
-    }
-    .is_warmup(start));
-    for (offset_ns, last_elapsed, expected) in [
-        (0, 0.0, None),
-        (1_000_000_000, 0.0, None),
-        (1_999_999_999, 0.0, None),
-        (2_000_000_000, 0.0, Some(1.0)),
-        (2_100_000_000, 1.0, None),
-        (2_500_000_000, 0.5, Some(1.5)),
-        (3_000_000_000, 1.0, Some(2.0)),
-        (5_000_000_000, 0.0, None),
-        (5_000_000_001, 0.0, None),
+    let open = Timing::new(start, Duration::ZERO, None).unwrap();
+    assert!(!open.is_warmup(start));
+    assert_eq!(open.end, None);
+    assert!(open.sample_due(start + Duration::from_secs(121), 121.0));
+    // Supply a full interval outside the window to test the phase checks
+    // independently of the minimum time since the previous sample.
+    for (offset_ns, interval, expected) in [
+        (0, 1.0, false),
+        (999_999_999, 1.0, false),
+        (1_000_000_000, 0.0, false),
+        (1_999_999_999, 0.999_999_999, false),
+        (2_000_000_000, 1.0, true),
+        (2_100_000_000, 0.1, false),
+        (2_500_000_000, 1.5, true),
+        (4_999_999_999, 1.0, true),
+        (5_000_000_000, 1.0, false),
+        (5_000_000_001, 1.0, false),
     ] {
         assert_eq!(
-            times.sample_elapsed(start + Duration::from_nanos(offset_ns), last_elapsed),
+            times.sample_due(start + Duration::from_nanos(offset_ns), interval),
             expected
         );
     }

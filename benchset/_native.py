@@ -512,6 +512,10 @@ class Native:
         self, benchmark: str, warmup: float, measurement: float, *, wrap_host: bool = False,
     ) -> Tuple[int, Optional[str]]:
         benchmark_id = self.benchmark_id(benchmark, wrap_host=wrap_host)
+        # This fixed-duration check validates the name and warmup first.
+        # auto_error checks the real limit, including the unlimited case.
+        if self._auto is not None:
+            measurement = DEFAULT_AUTO_MAX_SECONDS
         code = self.lib.benchset_validation_error(benchmark_id, self.double(warmup), self.double(measurement))
         if not code:
             return benchmark_id, None
@@ -530,7 +534,9 @@ class Native:
 
     def duration_error(self, warmup: float, measurement: float) -> Optional[str]:
         code = self.lib.benchset_duration_error(self.double(warmup), self.double(measurement))
-        return str(self.lib.benchset_validation_message(code, 1).decode('utf-8')) if code else None
+        if code:
+            return str(self.lib.benchset_validation_message(code, 1).decode('utf-8'))
+        return self.auto_error(self._auto, cli=True) if self._auto is not None else None
 
     def _target(self, auto: _Auto) -> CAutoTarget:
         target = CAutoTarget()
@@ -706,8 +712,7 @@ class Native:
             nonlocal unavailable
             try:
                 try:
-                    reason = self.validation_error(names[benchmark], current_warmup,
-                                                   DEFAULT_AUTO_MAX_SECONDS if auto else current_measurement)
+                    reason = self.validation_error(names[benchmark], current_warmup, current_measurement)
                     if reason is not None and not errors:
                         result = failed(names[benchmark], reason)
                     else:

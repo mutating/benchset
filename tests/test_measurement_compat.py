@@ -6,6 +6,7 @@ import json
 import pickle
 import sys
 import weakref
+from abc import ABCMeta
 from collections import namedtuple
 from dataclasses import (
     FrozenInstanceError,
@@ -27,6 +28,7 @@ from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
 import pytest
 
 from benchset import BenchmarkResult, Progress, SuiteResult, models
+from tests.helpers import LEGACY_RESULT_FIELDS, legacy_result_args
 
 _REQUIRES_SLOTS = pytest.mark.skipif(sys.version_info < (3, 10), reason='dataclass slots require Python 3.10')
 _SLOTTED = pytest.param(True, marks=_REQUIRES_SLOTS)
@@ -338,7 +340,8 @@ def test_prepared_mixin_still_reads_current_and_legacy_columns() -> None:
     current.__setstate__(item.__getstate__())
     assert (current.tag, current.docs) == ('saved', item.docs)
     legacy = Tagged('multi_core')
-    legacy.__setstate__(tuple(getattr(item, f.name) for f in fields(item) if f.name not in ('docs', *_POLICY)))
+    legacy.__setstate__((*legacy_result_args(item), item.tag))
+    assert legacy_result_args(legacy) == legacy_result_args(item)
     assert legacy.tag == 'saved'
 
 
@@ -464,8 +467,15 @@ def test_copy_fixed_result_preserves_client_defaults(export: Any) -> None:
 
     A validating client accepted the same export before auto existed. Also
     replay a client row and pass explicit overrides to ensure that only
-    redundant measurement defaults are ignored.
+    redundant measurement defaults are ignored. A str subclass that rejects
+    ordering catches unnecessary sorting when the export order is known.
     """
+    class Key(str):
+        __slots__ = ()
+
+        def __lt__(self, other: str) -> bool:
+            raise TypeError('keyword names cannot be sorted')
+
     @dataclass(frozen=True)
     class Report(BenchmarkResult):
         mode: str = 'prod'
@@ -478,6 +488,8 @@ def test_copy_fixed_result_preserves_client_defaults(export: Any) -> None:
     fixed = BenchmarkResult('single_core', measurement_seconds=3, elapsed_seconds=3.12)
     item = Report(**export(fixed))
     assert (item.mode, item.target_met, item.elapsed_seconds) == ('prod', True, 3.12)
+    row: Dict[str, Any] = {Key(k): v for k, v in export(fixed).items()}
+    assert Report(**row).mode == 'prod'
     explicit = Report(**{**export(fixed), 'mode': 'dev', 'target_met': False})
     for saved in (explicit, replace(explicit), Report(**export(explicit))):
         assert (saved.mode, saved.target_met) == ('dev', False)
@@ -958,7 +970,7 @@ def test_consumer_pickle_reads_pre_auto_layout(
     for record in (restored, auto):
         assert asdict(pickle.loads(pickle.dumps(record))) == asdict(record)
     if not own_docs:
-        row = {f.name: getattr(item, f.name) for f in fields(item) if f.name not in ('docs', *_POLICY)}
+        row = {name: getattr(item, name) for name in (*LEGACY_RESULT_FIELDS, 'tag')}
         legacy = model.__new__(model)
         legacy.__setstate__(row if benchmark == 'single_core' else tuple(row.values()))
         assert asdict(legacy) == asdict(item)
@@ -998,8 +1010,9 @@ def test_consumer_docs_and_policy_field_keep_positional_order(name: str) -> None
     client = make_dataclass('Client', [('docs', str, 'app'), ('tag', str, 'orig'), (name, str, 'manual')],
                             bases=(BenchmarkResult,), frozen=True)
     base = BenchmarkResult('single_core')
-    args = [getattr(base, f.name) for f in fields(base)[:18]]
+    args = legacy_result_args(base)
     result = client(*args, 'saved-docs', 'saved-tag', 'booking')
+    assert legacy_result_args(result) == args
     assert (result.docs, result.tag, getattr(result, name)) == ('saved-docs', 'saved-tag', 'booking')
 
 
@@ -1135,7 +1148,7 @@ def test_first_read_of_client_owned_archive(monkeypatch: pytest.MonkeyPatch, pro
         attrs['__getstate__'] = vars(_Consumer)['__getstate__']
         attrs['__setstate__'] = unwrap(vars(_Consumer)['__setstate__'])
     base = BenchmarkResult('multi_core', measurement_seconds=7)
-    payload = [getattr(base, member.name) for member in fields(base)[:18]] + ['original', 'saved']
+    payload = [*legacy_result_args(base), 'original', 'saved']
     if slots:
         payload.append('custom')
     source = type('ColdClient', (), {'__module__': __name__, '__getstate__': lambda _self: payload})
@@ -1144,6 +1157,7 @@ def test_first_read_of_client_owned_archive(monkeypatch: pytest.MonkeyPatch, pro
     target = make_dataclass('ColdClient', columns, bases=(BenchmarkResult,), frozen=True, namespace=attrs, **options)
     monkeypatch.setattr(sys.modules[__name__], 'ColdClient', target)
     item = pickle.loads(archive)
+    assert legacy_result_args(item) == legacy_result_args(base)
     assert (item.docs, item.tag, item.mode) == ('original', 'saved', 'custom' if slots else 7)
     assert item.max_deviation_percent is item.confidence_percent is item.target_met is None
 
@@ -1185,26 +1199,71 @@ def test_wrapped_initializer_keeps_policy_fields(slots: bool, publish: bool) -> 
     assert calls == [item, auto]
 
 
-def test_module_level_constructor_tracing(monkeypatch: pytest.MonkeyPatch) -> None:
+class _ClientMeta(type):
+    def __init__(cls, *args: Any) -> None:
+        super().__init__(*args)
+
+
+@pytest.mark.parametrize('meta', [type, ABCMeta, _ClientMeta])
+@pytest.mark.parametrize('layout', ['direct', 'inherited', 'both'])
+def test_module_level_constructor_tracing(monkeypatch: pytest.MonkeyPatch, layout: str, meta: type) -> None:
     """A logger forwarding to a module global must preserve explicit auto keywords, also on replace.
 
     Install the original initializer in the logger's globals, so there is
-    neither a closure pointing to it nor a functools.wraps link.
+    neither a closure pointing to it nor a functools.wraps link. Remove
+    the annotation's name before copying to simulate a type-only import
+    on Python 3.14+, where annotations are evaluated lazily. Creating the
+    parent after the child also exercises two layers of replay adapters.
+    Neither an inherited nor an ordinary metaclass initializer hides the logger.
     """
-    model: Any = make_dataclass('Logged', [], bases=(BenchmarkResult,), frozen=True)
+    parent: Any = dataclass(frozen=True)(meta('Logged', (BenchmarkResult,), {}))
     calls = []
 
-    def trace(self: Any, *args: Any, **kwargs: Any) -> None:
+    class ClientOption:
+        pass
+
+    def trace(self: Any, *args: Any, **kwargs: ClientOption) -> None:
         calls.append(self)
         _logged_init(self, *args, **kwargs)
 
-    monkeypatch.setitem(globals(), '_logged_init', model.__init__)
-    model.__init__ = trace
+    monkeypatch.setitem(globals(), '_logged_init', parent.__init__)
+    parent.__init__ = trace
+    model = parent if layout == 'direct' else type('Child', (parent,), {})
     item = model('single_core', measurement_seconds=7, mode='auto', confidence_percent=99, target_met=True)
+    expected = [item]
+    if layout == 'both':
+        expected.append(parent('single_core'))
+    del ClientOption
     clone = replace(item, max_deviation_percent=2)
     assert (item.mode, item.confidence_percent, item.target_met) == ('auto', 99, True)
     assert (clone.mode, clone.max_deviation_percent, clone.confidence_percent, clone.target_met) == ('auto', 2, 99, True)
-    assert calls == [item, clone]
+    assert calls == [*expected, clone]
+
+
+def test_replay_respects_a_metaclass_initializer_descriptor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Copying a row must honor a metaclass that intercepts class-level constructor lookup.
+
+    Install the property after the first row so it intercepts the adapted
+    initializer without affecting dataclass creation.
+    """
+    class Meta(type):
+        pass
+
+    @dataclass(frozen=True)
+    class Client(BenchmarkResult, metaclass=Meta):
+        tag: str = 'host'
+
+    item = Client('single_core', mode='auto')
+    original = Client.__init__
+    seen = []
+
+    def lookup(owner: type) -> Any:
+        seen.append(owner)
+        return original
+
+    monkeypatch.setattr(Meta, '__init__', property(lookup))
+    assert replace(item).mode == 'auto'
+    assert seen == [Client]
 
 
 @pytest.mark.parametrize('wrapped', [False, True])
@@ -1213,13 +1272,16 @@ def test_shared_validation_schema_keeps_the_measurement_callback(wrapped: bool) 
 
     Both direct and repeated records must pass through the public schema's
     normalizer. It must run inside client validators, with the shared
-    reference staying on the outermost schema.
+    reference staying on the outermost schema. Progress has no measurement
+    fields, so callers must retain the same schema for later updates.
     """
-    hook: Any = BenchmarkResult
     original: Any = {'type': 'dataclass'}
     if wrapped:
         original = {'type': 'function-after', 'schema': {'type': 'function-wrap', 'schema': original}}
     original['ref'] = 'result'
+    progress: Any = Progress
+    assert progress.__get_pydantic_core_schema__(Progress, lambda _: original) is original
+    hook: Any = BenchmarkResult
     schema = hook.__get_pydantic_core_schema__(BenchmarkResult, lambda _: original)
     assert schema['ref'] == 'result'
     if wrapped:
@@ -1997,8 +2059,9 @@ def test_multiple_generations_of_client_fields(property_only: bool) -> None:
     declarations: Any = own if property_only else [*own, ('target_met', bool, False)]
     child = make_dataclass('Child', declarations, namespace=attrs, bases=(parent,), frozen=True)
     base = BenchmarkResult('single_core', score=1)
-    args = [getattr(base, f.name) for f in fields(base)[:18]]
+    args = legacy_result_args(base)
     item = child(*args, 7, 'saved', *([] if property_only else [True]))
+    assert legacy_result_args(item) == args
     assert (item.row, item.label, item.target_met, item.mode) == (7, 'saved', True, 'client')
     assert replace(item, score=0).target_met is not property_only
 
@@ -2059,14 +2122,16 @@ def test_old_reader_accepts_unchanged_archives(kind: str, protocol: int) -> None
     }
     base = BenchmarkResult if kind == 'fixed' else Progress
     model: Any = make_dataclass('Record', [('source', str, 'client')], bases=(base,), frozen=True, **options)
-    item = model('single_core') if kind == 'fixed' else model('single_core', 'measurement', 1, 0., 1., 2., 3)
+    progress_args = ('single_core', 'measurement', 1, 0., 1., 2., 3)
+    item = model('single_core') if kind == 'fixed' else model(*progress_args)
     state = item.__reduce_ex__(protocol)[2]
     loaded = LegacyReader(BytesIO(pickle.dumps(state, protocol))).load()
     assert len(loaded) == (3 if kind == 'custom' else 2)
     if kind == 'custom':
         assert loaded.payload['source'] == 'client'
     else:
-        assert loaded.payload == [getattr(item, f.name) for f in fields(item) if f.name not in (*_POLICY, 'docs')]
+        expected = legacy_result_args(item) if kind == 'fixed' else progress_args
+        assert loaded.payload == [*expected, 'client']
 
 
 @pytest.mark.parametrize('reader', ['default', 'init', 'copy', 'summary'])
@@ -2148,7 +2213,7 @@ def test_fixed_client_label_stays_compatible_with_old_reader(
     state: Any = item.__reduce_ex__(4)[2]
     if use_fields:
         assert type(state) is dict
-        assert set(state) == {f.name for f in fields(item) if f.init and f.name not in _POLICY}
+        assert set(state) == {*LEGACY_RESULT_FIELDS, 'profile'}
     else:
         assert state.payload == {k: v for k, v in vars(item).items() if k == name or k not in _POLICY}
     assert asdict(pickle.loads(pickle.dumps(item))) == asdict(item)
@@ -2158,7 +2223,7 @@ def test_fixed_client_label_stays_compatible_with_old_reader(
 def test_legacy_reader_keeps_post_init_output(slots: bool) -> None:
     """A reader that reruns a client constructor must keep the fields computed there.
 
-    Mimic an old writer by filtering out the new measurement fields. The
+    Mimic an old writer with the original constructor's field names. The
     reader reflects over the old columns and reruns the generated initializer.
     """
     def load(item: Any, data: Any) -> None:
@@ -2172,7 +2237,7 @@ def test_legacy_reader_keeps_post_init_output(slots: bool) -> None:
     # The 3.10 decorator replaces an explicitly defined slotted reader.
     model.__setstate__ = load
     item = model('single_core', measurement_seconds=7)
-    values = {f.name: getattr(item, f.name) for f in fields(item) if f.init and f.name not in _POLICY}
+    values = {name: getattr(item, name) for name in LEGACY_RESULT_FIELDS}
     target = model.__new__(model)
     target.__setstate__(pickle.loads(pickle.dumps(values)))
     assert asdict(target) == asdict(item)
@@ -2291,21 +2356,16 @@ def test_slotted_reader_understands_custom_getter(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize('benchmark', ['single_core', 'multi_core'])
-def test_replaying_old_state_replaces_previous_auto_policy(benchmark: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_replaying_old_state_replaces_previous_auto_policy(benchmark: str) -> None:
     """A client reusing a record for legacy state must not keep the previous automatic verdict.
 
-    Hide the new fields in the writer to model the old dictionary and
-    positional formats. Replay both directly on an already populated object.
+    Recreate both old formats with catalog docs after the client tag.
+    Load them directly onto an existing automatic record.
     """
     legacy = _Consumer(benchmark, measurement_seconds=9, tag='old')
     current = replace(_Consumer('multi_core', measurement_seconds=7), mode='auto', confidence_percent=93, target_met=True)
-    schema = {k: v for k, v in _Consumer.__dataclass_fields__.items() if k not in _POLICY}
-    # Direct pre-auto getters appended the catalog translation after client fields.
-    schema['docs'] = schema.pop('docs')
-    with monkeypatch.context() as patch:
-        patch.setattr(_Consumer, '__dataclass_fields__', schema)
-        data = legacy.__getstate__()
-    current.__setstate__(data)
+    row = {name: getattr(legacy, name) for name in (*LEGACY_RESULT_FIELDS, 'tag', 'docs')}
+    current.__setstate__(row if benchmark == 'single_core' else tuple(row.values()))
     assert asdict(current) == asdict(legacy)
 
 
@@ -2433,7 +2493,7 @@ def test_fixed_slot_writer_keeps_client_columns(monkeypatch: pytest.MonkeyPatch,
     record = model('single_core', measurement_seconds=30, host='server')
     state = record.__reduce_ex__(protocol)[2]
     row = state if name == 'docs' else state.payload
-    assert row == [getattr(record, f.name) for f in fields(record)[:18]] + ['manual', 'server']
+    assert row == [*legacy_result_args(record), 'manual', 'server']
     assert asdict(pickle.loads(pickle.dumps(record, protocol))) == asdict(record)
 
 
@@ -2445,7 +2505,7 @@ def test_fixed_consumer_keeps_pre_auto_payload(benchmark: str) -> None:
     if benchmark == 'single_core':
         assert state.payload == {k: v for k, v in vars(item).items() if k not in _POLICY}
     else:
-        assert state.payload == (*(getattr(item, f.name) for f in fields(item)[:18]), 'saved', item.docs)
+        assert state.payload == (*legacy_result_args(item), 'saved', item.docs)
     assert asdict(pickle.loads(pickle.dumps(item))) == asdict(item)
 
 
