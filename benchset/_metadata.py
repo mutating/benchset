@@ -44,6 +44,9 @@ class Metadata(TypedDict):
     benchmarks_docs: Dict[str, Dict[str, str]]
     default_warmup_seconds: float
     default_measurement_seconds: float
+    default_auto_max_seconds: float
+    default_max_deviation_percent: float
+    default_confidence_percent: float
     reference_machine: ReferenceMachineData
     reference_run: ReferenceRunData
     memory_reference_run: ReferenceRunData

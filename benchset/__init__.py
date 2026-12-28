@@ -8,11 +8,15 @@ from benchset.api import (
 )
 from benchset.models import (
     BENCHMARKS as BENCHMARKS,
+    DEFAULT_AUTO_MAX_SECONDS as DEFAULT_AUTO_MAX_SECONDS,
+    DEFAULT_CONFIDENCE_PERCENT as DEFAULT_CONFIDENCE_PERCENT,
+    DEFAULT_MAX_DEVIATION_PERCENT as DEFAULT_MAX_DEVIATION_PERCENT,
     DEFAULT_MEASUREMENT_SECONDS as DEFAULT_MEASUREMENT_SECONDS,
     DEFAULT_WARMUP_SECONDS as DEFAULT_WARMUP_SECONDS,
     MEMORY_BENCHMARKS as MEMORY_BENCHMARKS,
     AggregatedScores as AggregatedScores,
     BenchmarkResult as BenchmarkResult,
+    MeasurementMode as MeasurementMode,
     Progress as Progress,
     Sample as Sample,
     SuiteResult as SuiteResult,

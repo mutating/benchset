@@ -402,11 +402,13 @@ print('self-contained')
 
 
 def test_multiplier_is_a_real_optional_field_appended_after_legacy_positional_arguments() -> None:
+    """Keep old positional result records, optional scores and archived docs intact when adding timing fields."""
     samples = (Sample(1.0, 1.0, 8, 8.0),)
     legacy = BenchmarkResult('single_core', '1.2.3', 'completed', 'reason', 8.0, 'iterations/s', 1,
                              0.5, 2.5, 1.0, 8, 9, samples, 0.0, True)
-    assert [field.name for field in fields(BenchmarkResult)][-4:] == [
-        'pi_equivalent', 'reference_machine', 'reference_run', 'docs',
+    assert [field.name for field in fields(BenchmarkResult)][-8:] == [
+        'pi_equivalent', 'reference_machine', 'reference_run',
+        'mode', 'max_deviation_percent', 'confidence_percent', 'target_met', 'docs',
     ]
     assert_result_references(legacy)
     assert legacy.pi_equivalent is None
@@ -433,6 +435,7 @@ def test_multiplier_is_a_real_optional_field_appended_after_legacy_positional_ar
 
 
 def test_documentation_field_preserves_subclass_positional_arguments() -> None:
+    """Keep client tags positional while inferring the fixed mode from its original duration argument."""
     @dataclass(frozen=True)
     class TaggedResult(BenchmarkResult):
         tag: str = 'default'
@@ -445,6 +448,7 @@ def test_documentation_field_preserves_subclass_positional_arguments() -> None:
                           0.5, 2.5, 1.0, 8, 9, (), None, False, 0.5, PI_REFERENCE_MACHINE, PI_REFERENCE_RUN, 'result')
     progress = TaggedProgress('single_core', 'warmup', 1, 0.5, 1.0, 2.0, 8, 'progress')
     assert result.tag == 'result'
+    assert result.mode == 2.5
     assert progress.tag == 'progress'
     assert result.docs == benchset.BENCHMARKS_DOCS['multi_core']
     assert progress.docs == benchset.BENCHMARKS_DOCS['single_core']
@@ -1125,8 +1129,14 @@ def test_snapshot_allocation_preserves_consumer_mixin_arguments() -> None:
 
 
 def test_reloading_models_preserves_docs_for_preexisting_result_types() -> None:
+    """Existing keys and subclasses must keep their original semantics across a model reload.
+
+    Reload in a subprocess to avoid replacing the test suite's classes. Use
+    otherwise identical fixed and automatic keys, then subclass the original
+    public type after the reload to exercise post-init and catalog lookup.
+    """
     program = '''
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from importlib import reload
 import sys
 import benchset
@@ -1134,7 +1144,33 @@ from benchset import models
 
 result = benchset.BenchmarkResult('single_core')
 progress = benchset.Progress('multi_core', 'warmup', 1, 0., 0., 1., 0)
+automatic = benchset.BenchmarkResult('single_core', mode='auto', confidence_percent=97)
+saved = {result: 'fixed', automatic: 'auto'}
+hashes = hash(result), hash(automatic)
 reload(models)
+assert result != automatic
+assert hashes == (hash(result), hash(automatic))
+assert (saved[result], saved[automatic]) == ('fixed', 'auto')
+cloned = replace(automatic, reason='saved')
+assert (cloned.mode, cloned.confidence_percent) == ('auto', 97)
+
+@dataclass(frozen=True)
+class Client(benchset.BenchmarkResult):
+    tag: str = 'saved'
+
+    def __post_init__(self):
+        object.__setattr__(self, 'mode', self.tag)
+
+client = Client(**vars(result))
+assert client.mode == 'saved'
+assert replace(client, tag='new').mode == 'new'
+
+class View(benchset.BenchmarkResult):
+    @property
+    def mode(self):
+        return self.benchmark
+
+assert View(**asdict(result)).mode == result.benchmark
 if sys.version_info >= (3, 10):
     @dataclass(frozen=True, slots=True)
     class Tagged(benchset.BenchmarkResult):
@@ -3820,6 +3856,12 @@ def test_late_consumer_docs_property_stays_out_of_snapshot_records(
 def test_slot_archive_does_not_overwrite_a_later_consumer_property(
     base: type, protocol: int, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A client can replace docs after saving a slotted record.
+
+    Read both the raw state and the pickle after installing the property.
+    Neither the saved translations nor omitted measurement columns may
+    displace the client's trailing source field.
+    """
     def set_docs(_snapshot: object, value: str) -> None:
         if type(value) is not str:
             raise TypeError('Notes require text')

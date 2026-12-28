@@ -510,11 +510,11 @@ fn live_callbacks_results_samples_precancel_and_single_use() {
     }
 }
 
-/// A panicking runner still publishes the selected benchmark and the original
-/// duration bits, even when the result lock needs poison recovery.
+/// A constructor panic returns a null handle. A panicking runner still publishes
+/// the selected benchmark and the original duration bits after lock poisoning.
 #[test]
 fn panic_boundary_create_and_poison_recovery() {
-    assert!(create_handle(&mut || panic!("constructor fault")).is_null());
+    assert!(create_handle::<Handle>(|| panic!("constructor fault")).is_null());
     unsafe {
         let h = Owned::new();
         let poisoned = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -650,5 +650,150 @@ fn complete_result_mapping_unicode_nul_and_large_unsigned_fields() {
                 }
             }
         }
+    }
+}
+
+/// Exercise the new C getter on both handle kinds, including a pre-cancelled unlimited run.
+/// Poison the result lock deliberately to verify that recovery preserves the saved settings.
+#[test]
+fn automatic_handles_keep_the_original_config_layout_and_add_result_metadata() {
+    use crate::tests::TEST_LOCK;
+    let _serial = TEST_LOCK.lock().unwrap();
+    unsafe {
+        let mut c = config();
+        let original_size = c.struct_size;
+        assert_eq!(benchset_default_auto_config(ptr::null_mut()), 0);
+        assert_eq!(benchset_default_auto_config(&mut c), 1);
+        assert_eq!(c.struct_size, original_size);
+        assert_eq!((c.warmup_seconds, c.measurement_seconds), (0.0, 120.0));
+        let mut target = benchset_default_auto_target();
+        assert_eq!(target, AutoTarget::default());
+        assert_eq!(super::config::benchset_auto_error(target), 0);
+        target.confidence_percent = 91.25;
+        target.max_deviation_percent = 3.75;
+        let mut out = MaybeUninit::<CMeasurement>::uninit();
+        let size = size_of::<CMeasurement>() as u32;
+        for auto in [true, false] {
+            let h = if auto {
+                Owned(benchset_create_auto(target))
+            } else {
+                Owned::new()
+            };
+            assert_eq!(benchset_measurement(h.0, out.as_mut_ptr(), size), 0);
+            c.measurement_seconds = 0.05;
+            assert_eq!(benchset_run(h.0, &c, None, ptr::null_mut()), 0);
+            assert_eq!(benchset_measurement(h.0, out.as_mut_ptr(), size - 1), 0);
+            assert_eq!(benchset_measurement(h.0, out.as_mut_ptr(), size), 1);
+            let view = out.assume_init_ref();
+            assert_eq!(view.mode, u32::from(auto));
+            assert_eq!(view.measurement_seconds, 0.05);
+            assert_eq!(view.target_met, 0);
+            assert_eq!(view.confidence_percent, if auto { 91.25 } else { 0.0 });
+            assert_eq!(view.max_deviation_percent, if auto { 3.75 } else { 0.0 });
+        }
+        let handle = Owned(benchset_create_auto(target));
+        c.measurement_seconds = 0.0;
+        benchset_cancel(handle.0);
+        assert_eq!(
+            benchset_run(handle.0, &c, None, ptr::null_mut()),
+            Status::Cancelled as u32
+        );
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = (*handle.0).result.lock().unwrap();
+            panic!("controlled measurement mutex poison");
+        }));
+        assert_eq!(benchset_measurement(handle.0, out.as_mut_ptr(), size), 1);
+        assert_eq!(out.assume_init_ref().measurement_seconds, 0.0);
+    }
+}
+
+/// Neither a null pointer nor an incompatible prefix supplies readable durations.
+/// Each handle must report its own defaults without starting any work.
+#[test]
+fn unreadable_config_uses_the_handles_defaults() {
+    unsafe {
+        let mut invalid = config();
+        invalid.abi_version += 1;
+        for pointer in [ptr::null(), &invalid as *const Config] {
+            for (handle, warmup, limit) in [
+                (
+                    Owned(benchset_create_auto(AutoTarget::default())),
+                    0.0,
+                    120.0,
+                ),
+                (Owned::new(), 120.0, 60.0),
+            ] {
+                assert_eq!(
+                    benchset_run(handle.0, pointer, None, ptr::null_mut()),
+                    Status::Failed as u32
+                );
+                let saved = result(handle.0);
+                assert_eq!(
+                    (saved.warmup_seconds, saved.measurement_seconds),
+                    (warmup, limit)
+                );
+                assert_eq!(saved.elapsed_seconds, 0.0);
+            }
+        }
+    }
+}
+
+/// A rejected auto target must retain the caller's fractional limit and the
+/// specific validation error even when no benchmark was started. Also check
+/// that a positive limit rounding to zero cannot create an unlimited handle.
+#[test]
+fn invalid_auto_target_preserves_the_requested_window() {
+    unsafe {
+        let mut c = config();
+        c.warmup_seconds = 0.25;
+        c.measurement_seconds = 0.1;
+        let h = Owned(benchset_create_auto(AutoTarget {
+            confidence_percent: 100.0,
+            ..AutoTarget::default()
+        }));
+        assert_eq!(
+            benchset_run(h.0, &c, None, ptr::null_mut()),
+            Status::Failed as u32
+        );
+        assert_eq!(
+            reason(h.0),
+            "confidence_percent must be finite and strictly between 0 and 100"
+        );
+        let mut out = MaybeUninit::<CMeasurement>::uninit();
+        assert_eq!(
+            benchset_measurement(h.0, out.as_mut_ptr(), size_of::<CMeasurement>() as u32),
+            1
+        );
+        let view = out.assume_init_ref();
+        assert_eq!(view.mode, 1);
+        assert_eq!(view.measurement_seconds, 0.1);
+        assert_eq!(view.confidence_percent, 100.0);
+
+        c.measurement_seconds = 1e-10;
+        let tiny = Owned(benchset_create_auto(AutoTarget::default()));
+        assert_eq!(
+            benchset_run(tiny.0, &c, None, ptr::null_mut()),
+            Status::Failed as u32
+        );
+        assert_eq!(reason(tiny.0), "measurement duration must be positive");
+    }
+}
+
+/// Reject an invalid warmup without suggesting that a valid unlimited
+/// deadline must be positive. The legacy diagnostic stays specific to fixed runs.
+#[test]
+fn bad_warmup_does_not_reject_an_unlimited_deadline() {
+    unsafe {
+        let mut c = config();
+        c.warmup_seconds = -1.0;
+        c.measurement_seconds = 0.0;
+        let handle = Owned(benchset_create_auto(AutoTarget::default()));
+        assert_eq!(
+            benchset_run(handle.0, &c, None, ptr::null_mut()),
+            Status::Failed as u32
+        );
+        assert!(reason(handle.0).contains("warmup >= 0"));
+        assert!(reason(handle.0).contains("0 means unlimited"));
+        assert_eq!(result(handle.0).measurement_seconds, 0.0);
     }
 }

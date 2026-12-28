@@ -9,7 +9,9 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import MISSING, Field, dataclass, field, fields
+from enum import Enum
 from functools import (
+    WRAPPER_ASSIGNMENTS,
     partial,
     partialmethod,
     singledispatchmethod,
@@ -40,6 +42,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    Literal,
     Mapping,
     NamedTuple,
     Optional,
@@ -98,6 +101,7 @@ _DATACLASS_FIELD = cast(object, getattr(dataclasses, '_FIELD', _MISSING))
 _DATACLASS_CLASSVAR = cast(object, getattr(dataclasses, '_FIELD_CLASSVAR', _MISSING))
 _DATACLASS_INITVAR = cast(object, getattr(dataclasses, '_FIELD_INITVAR', _MISSING))
 _DATACLASS_FIELDS_CODE = cast('_PythonFunction', fields).__code__
+_DATACLASS_REPLACE_CODE = cast('_PythonFunction', getattr(dataclasses, '_replace', cast(object, dataclasses.replace))).__code__
 _DATACLASS_GET_FIELD = cast(object, getattr(dataclasses, '_get_field', None))
 _DATACLASS_GET_FIELD_CODE = cast(Optional[CodeType], getattr(_DATACLASS_GET_FIELD, '__code__', None))
 _DATACLASS_PROCESS = cast(object, getattr(dataclasses, '_process_class', None))
@@ -114,10 +118,14 @@ _LIVE_ARCHIVE_SOURCE: 'ContextVar[Optional[ReferenceType[_DocumentedSnapshot]]]'
     '_LIVE_ARCHIVE_SOURCE', default=None,
 )
 _LIVE_ARCHIVE_DOCS: 'WeakValueDictionary[int, _DocumentedSnapshot]' = WeakValueDictionary()
+_ARCHIVE_DOC_IDS: 'Dict[int, Tuple[ReferenceType[_DocumentedSnapshot], int]]' = {}
 _ArchiveDocsKey = Tuple[int, Tuple[Tuple[str, str], ...]]
 _LIVE_ARCHIVE_COPIES: 'WeakValueDictionary[Tuple[_ArchiveDocsKey, int], _DocumentedSnapshot]' = WeakValueDictionary()
 _ARCHIVE_CACHE_LOCK = RLock()
 _PENDING_REPLAYS: 'WeakValueDictionary[int, _DocumentedSnapshot]' = WeakValueDictionary()
+_INIT_FIELDS: 'ContextVar[Optional[Tuple[ReferenceType[BenchmarkResult], Tuple[str, ...]]]]' = ContextVar(
+    '_INIT_FIELDS', default=None,
+)
 _CONSUMER_ANNOTATIONS: 'ContextVar[Tuple[Tuple[ReferenceType[type], Callable[[type], None]], ...]]' = ContextVar(
     '_CONSUMER_ANNOTATIONS', default=(),
 )
@@ -143,6 +151,180 @@ _MAPPING_STATE_MEMBERS = (
 )
 DEFAULT_WARMUP_SECONDS = DATA['default_warmup_seconds']
 DEFAULT_MEASUREMENT_SECONDS = DATA['default_measurement_seconds']
+DEFAULT_AUTO_MAX_SECONDS = DATA['default_auto_max_seconds']
+DEFAULT_MAX_DEVIATION_PERCENT = DATA['default_max_deviation_percent']
+DEFAULT_CONFIDENCE_PERCENT = DATA['default_confidence_percent']
+MeasurementMode = Union[float, int, Literal['auto']]
+if TYPE_CHECKING:  # pragma: no cover
+    # Existing clients can store their own label or enumeration in mode.
+    _StoredMode = Union[float, str, Enum]
+else:
+    _StoredMode = MeasurementMode
+# A local client class can be serialized by value. Its wrapped hooks run
+# in this module's globals, so serializers must resolve their module here.
+_HOOK_ATTRIBUTES = tuple(name for name in WRAPPER_ASSIGNMENTS if name != '__module__')
+_MEASUREMENT_FIELDS = ('mode', 'max_deviation_percent', 'confidence_percent', 'target_met')
+_POLICY_METADATA: Mapping[str, bool] = {'benchset_measurement': True}
+
+
+def _is_auto(value: object) -> bool:
+    return issubclass(type(value), str) and str.__str__(cast(str, value)) == 'auto'
+
+
+def _is_policy_field(member: 'Field[object]') -> bool:
+    return cast(Mapping[str, object], member.metadata).get('benchset_measurement') is True
+
+
+def _is_result_base(model: type) -> bool:
+    return _class_namespace(model).get('_benchset_result_base') is model
+
+
+def _result_base(model: type) -> Optional[type]:
+    """Resolve the original result class even if reload() has rebound its global name."""
+    for base in _class_mro(model):
+        if _is_result_base(base):
+            return base
+    return None
+
+
+def _result_schema(snapshot: 'BenchmarkResult') -> Mapping[str, 'Field[object]']:
+    # A reader can project away columns that the constructor must initialize.
+    return cast(Mapping[str, 'Field[object]'], _class_member(_class_mro(type(snapshot)), '__dataclass_fields__'))
+
+
+def _inherited_fields(owner: type) -> Optional[Mapping[str, 'Field[object]']]:
+    namespace = _class_namespace(owner)
+    if '__dataclass_fields__' in namespace:
+        return None
+    return cast(Optional[Mapping[str, 'Field[object]']], namespace.get('_benchset_inherited_fields'))
+
+
+def _measurement_keys(snapshot: 'BenchmarkResult') -> Tuple[str, ...]:
+    """Skip fields owned by a consumer, even if they share a policy field's name."""
+    if type(snapshot) is BenchmarkResult:
+        return _MEASUREMENT_FIELDS
+    schema = _result_schema(snapshot)
+    return tuple(key for key in _MEASUREMENT_FIELDS if key in schema and _is_policy_field(schema[key]))
+
+
+def _has_auto_policy(result: 'BenchmarkResult') -> bool:
+    # A legacy application can assign its own mode = 'auto' after super().
+    # Genuine automatic records always have both requested percentages.
+    keys = _measurement_keys(result)
+    targets = [k for k in ('confidence_percent', 'max_deviation_percent') if k in keys]
+    if 'mode' not in keys:
+        # A client can own mode but load the remaining columns from an
+        # automatic snapshot. An application verdict alone is insufficient.
+        return bool(targets) and all(cast(object, getattr(result, key, None)) is not None for key in targets)
+    # A client can also replace 'auto' with its own label after construction.
+    # Both targets together identify the original measurement in either case.
+    return (len(targets) == 2 or _is_auto(result.mode)) and all(
+        cast(object, getattr(result, key)) is not None for key in targets
+    )
+
+
+def _stored_value(snapshot: '_DocumentedSnapshot', stored: Mapping[str, object], name: str) -> object:
+    """Read a client assignment without evaluating properties or class defaults."""
+    if name in stored:
+        return stored[name]
+    member = _class_member(_class_mro(type(snapshot)), name)
+    if type(member) is MemberDescriptorType:
+        with suppress(AttributeError):
+            return cast(object, member.__get__(snapshot))
+    return _MISSING
+
+
+def _same_duration(mode: object, seconds: object) -> bool:
+    """Allow separate decoded numbers without calling a client equality hook."""
+    return (type(mode) in (float, int) and type(seconds) in (float, int) and mode == seconds)
+
+
+class _ClientArgument(NamedTuple):
+    name: str
+    type: object
+    default: object
+
+
+def _incompatible_column(member: 'Union[Field[object], _ClientArgument]') -> bool:
+    """Identify simple client declarations without evaluating forward references."""
+    annotation = cast(object, member.type)
+    if member.name == 'mode':
+        # A default string can also belong to a union accepting numbers.
+        return (annotation is str
+                or (isinstance(member.default, Enum) and annotation is type(member.default))
+                or (type(annotation) is str and annotation in ('str', 'Optional[str]', 'str | None'))
+                or cast(Tuple[object, ...], typing.get_args(annotation)) == (str, type(None)))
+    return (annotation is bool or annotation is float or annotation is int
+            or (type(annotation) is str and annotation in ('bool', 'float', 'int')))
+
+
+def _adapt_result_row(schema: Mapping[str, 'Union[Field[object], _ClientArgument]'], kwargs: Dict[str, object]) -> None:
+    """Accept a vars()/asdict() export even when the client owns a new column."""
+    if 'measurement_seconds' not in kwargs:
+        return
+    # Recognize a projection of a base export before removing docs. A
+    # client's own export places its fields at their declaration positions,
+    # even when their values match a duration or an empty column.
+    columns = tuple(name for name in kwargs if name in _result_fields)
+    mode = kwargs.get('mode')
+    seconds = kwargs['measurement_seconds']
+    duration = mode is seconds or _same_duration(mode, seconds)
+    fixed = 'mode' in kwargs and not _is_auto(mode)
+    # replace() supplies the legacy fields too, including elapsed_seconds.
+    # A complete policy or docs distinguishes a row from those arguments.
+    exported = 'docs' in kwargs or all(name in kwargs for name in _MEASUREMENT_FIELDS)
+    ordered = fixed and exported and any(
+        columns == tuple(name for name in layout if name in kwargs) for layout in _RESULT_EXPORTS
+    )
+    ambiguous = fixed and duration and (not exported or columns == tuple(sorted(columns)))
+    for name in _MEASUREMENT_FIELDS:
+        member = schema.get(name)
+        if name not in kwargs:
+            continue
+        if not isinstance(member, _ClientArgument):
+            if member is None or not member.init or cast(object, getattr(member, '_field_type', None)) is _DATACLASS_CLASSVAR:
+                kwargs.pop(name)
+                continue
+            if _is_policy_field(member) or (member.default is MISSING and member.default_factory is MISSING):
+                continue
+        # Sorting keys or filtering empty columns can erase that distinction.
+        # Keep valid client values, including explicit nulls on optional fields.
+        redundant = duration if name == 'mode' else kwargs[name] is None
+        if redundant and (ordered or (ambiguous and _incompatible_column(member))):
+            kwargs.pop(name)
+
+
+def _restore_measurement_fields(
+    snapshot: 'BenchmarkResult', kwargs: Dict[str, object], keys: Tuple[str, ...],
+) -> Tuple[str, ...]:
+    active = _active_archive_schema()
+    if active is not None and active.snapshot is snapshot and active.pre_auto:
+        # This constructor handles the old row. Do not reapply defaults
+        # after the client's post-init hook has computed its own values.
+        active.pre_auto = False
+    elif type(snapshot) is not BenchmarkResult:
+        if keys != _MEASUREMENT_FIELDS:
+            _adapt_result_row(_result_schema(snapshot), kwargs)
+        stored = _snapshot_dict(snapshot)
+        keys = tuple(key for key in keys if key in kwargs or _stored_value(snapshot, stored, key) is _MISSING)
+    for key in keys:
+        object.__setattr__(snapshot, key, kwargs.pop(key, None))
+    return keys
+
+
+def _archive_policy(snapshot: '_DocumentedSnapshot', *, client_reader: bool) -> Tuple[bool, Tuple[str, ...]]:
+    """Tag non-default settings, or omit redundant fields to preserve old positional records."""
+    if not isinstance(snapshot, BenchmarkResult):
+        return False, ()
+    keys = _measurement_keys(snapshot)
+    if client_reader and keys == _MEASUREMENT_FIELDS and not _has_auto_policy(snapshot):
+        # A reflective writer never included computed labels among the init fields.
+        return False, keys
+    for key in keys:
+        default = cast(object, getattr(snapshot, 'measurement_seconds', None)) if key == 'mode' else None
+        if cast(object, getattr(snapshot, key, None)) is not default:
+            return True, ()
+    return False, keys
 
 
 def _memory_unit(benchmark: str) -> Optional[str]:
@@ -168,22 +350,22 @@ def _raw_annotations(namespace: Mapping[str, object]) -> object:
     return namespace.get('__annotations__', namespace.get('__annotations_cache__'))
 
 
-def _declares_docs_annotation(cls: type) -> bool:
+def _declares_annotation(cls: type, name: str = 'docs') -> bool:
     namespace = _class_namespace(cls)
     annotations = _raw_annotations(namespace)
     if issubclass(type(annotations), dict):
         contains = cast(Callable[[Dict[str, object], str], bool], dict.__contains__)
-        return contains(cast(Dict[str, object], annotations), 'docs')
+        return contains(cast(Dict[str, object], annotations), name)
     annotate = namespace.get('__annotate_func__')
     if type(annotate) is _FUNCTION:  # pragma: no cover (<py314)
-        return _compiled_docs_annotation(cast(FunctionType, annotate))
+        return _compiled_annotation(cast(FunctionType, annotate), name)
     return False
 
 
-def _compiled_docs_annotation(function: FunctionType) -> bool:  # pragma: no cover (<py314)
+def _compiled_annotation(function: FunctionType, name: str) -> bool:  # pragma: no cover (<py314)
     code = function.__code__
     if (code.co_name != '__annotate__' or '__classdict__' not in code.co_freevars
-            or 'docs' not in cast(Tuple[object, ...], code.co_consts)):
+            or name not in cast(Tuple[object, ...], code.co_consts)):
         return False
 
     # Inspect the compiler's declared keys without executing postponed type expressions.
@@ -201,7 +383,7 @@ def _compiled_docs_annotation(function: FunctionType) -> bool:  # pragma: no cov
                 and after.opname == 'CONTAINS_OP' and jump.opname == 'POP_JUMP_IF_FALSE'
                 and before.argval not in active):
             skip_until = cast(int, jump.argval)
-        elif key.opname == 'LOAD_CONST' and key.argval == 'docs' and after.opname == 'STORE_SUBSCR':
+        elif key.opname == 'LOAD_CONST' and key.argval == name and after.opname == 'STORE_SUBSCR':
             return True
     return False
 
@@ -230,7 +412,7 @@ def _declares_catalog_docs(model: type) -> Optional[bool]:
         origins = cast(Tuple[type, ...], _class_namespace(type(member)).get('origins', ()))
         if any(model is origin for origin in origins):  # pragma: no branch
             return True
-    return False if _declares_docs_annotation(model) else None
+    return False if _declares_annotation(model) else None
 
 
 def _uses_catalog_docs(model: type) -> bool:
@@ -299,6 +481,32 @@ def _store_catalog_docs(snapshot: '_DocumentedSnapshot') -> Optional[Dict[str, s
         return docs
 
 
+def _has_archive_reader(owner: type, *, direct: bool = False) -> bool:
+    # Only a prepared reader needs layout tracking. The default descriptor
+    # can also delegate to an unrelated mixin or load a plain dictionary.
+    setter = _class_member(_class_mro(owner), '__setstate__')
+    return (issubclass(type(setter), _ArchiveReader) and setter is not _class_namespace(BenchmarkResult).get('__setstate__')
+            and not (direct and cast(_ArchiveReader, setter).public_layout))
+
+
+def _index_archive_docs(snapshot: '_DocumentedSnapshot', docs: object) -> None:
+    """Retain one lookup per live owner, including when a client replaces its map."""
+    identity, key = id(snapshot), id(docs)
+    with _ARCHIVE_CACHE_LOCK:
+        previous = _ARCHIVE_DOC_IDS.get(identity)
+        if previous is None:
+            def discard(_owner: 'ReferenceType[_DocumentedSnapshot]') -> None:
+                _ARCHIVE_DOC_IDS.pop(identity, None)
+
+            owner = ref(snapshot, discard)
+        else:
+            owner, old = previous
+            if old != key and _LIVE_ARCHIVE_DOCS.get(old) is snapshot:
+                del _LIVE_ARCHIVE_DOCS[old]
+        _ARCHIVE_DOC_IDS[identity] = owner, key
+        _LIVE_ARCHIVE_DOCS[key] = snapshot
+
+
 class _SnapshotDocs:
     """Supply missing docs for manual snapshots and pre-catalog archives."""
 
@@ -317,16 +525,15 @@ class _SnapshotDocs:
             if active is not None and active.snapshot is snapshot:
                 active.read_docs = True
             elif active is None and owner is not Progress and owner is not BenchmarkResult:
-                setter = _class_member(_class_mro(owner), '__setstate__')
-                if issubclass(type(setter), _ArchiveReader) and _snapshot_owns_docs(snapshot, docs):
-                    _LIVE_ARCHIVE_DOCS[id(docs)] = snapshot
+                if _has_archive_reader(owner, direct=True) and _uses_catalog_docs(owner) and _snapshot_owns_docs(snapshot, docs):
+                    _index_archive_docs(snapshot, docs)
                     if _direct_archive_field_read(owner):
                         copy_key = _docs_copy_key(owner, docs)
                         if copy_key is not None:
                             with _ARCHIVE_CACHE_LOCK:
                                 _LIVE_ARCHIVE_COPIES[(copy_key, id(snapshot))] = snapshot
         if source is not None and source() is snapshot:
-            _LIVE_ARCHIVE_DOCS[id(docs)] = snapshot
+            _index_archive_docs(snapshot, docs)
         return docs
 
     def __set__(self, snapshot: '_DocumentedSnapshot', value: Optional[Dict[str, str]]) -> None:
@@ -389,7 +596,14 @@ def _inherited_docs_annotation(owner: type, member: 'Field[object]', *, resolve:
 
 
 def _preserve_consumer_docs_schema(model: type, schema: Mapping[str, 'Field[object]']) -> None:
-    _CLASS_SETATTR(model, '__dataclass_fields__', {**schema, 'docs': _CONSUMER_DOCS_MEMBER})
+    members = {**schema, 'docs': _CONSUMER_DOCS_MEMBER}
+    _CLASS_SETATTR(model, '__dataclass_fields__', _ArchiveFields(members) if issubclass(model, BenchmarkResult) else members)
+
+
+@dataclass(frozen=True)
+class _PolicyRecord:
+    """Tag new records inside the original archive, whose tuple arity is fixed."""
+    data: object
 
 
 class _CatalogArchiveState(NamedTuple):
@@ -418,6 +632,9 @@ class _ArchiveSchema:
     docs_position: Optional[int] = None
     astuple: bool = False
     read_docs: bool = False
+    has_policy: bool = False
+    omit_policy: Tuple[str, ...] = ()
+    pre_auto: bool = False
     named: Optional[object] = None
     payload: object = _MISSING
 
@@ -488,7 +705,27 @@ if TYPE_CHECKING:  # pragma: no cover
 
     class _InheritedPseudoField(Field[object]):
         pass
+
+    class _MeasurementField(Field[object]):
+        pass
 else:
+    class _MeasurementField(Field):
+        """Accept policy keywords without generating writes to client-owned attributes."""
+        __slots__ = ()
+        if sys.version_info < (3, 10):  # pragma: no cover (>=py310)
+            kw_only = True
+
+        def __getattribute__(self, name: str) -> object:
+            # The adapter already stored these values. Skip just the assignment,
+            # using the same path as InitVar in the generated constructor body.
+            if name == '_field_type' and _archive_frame_code(_archive_frame(1)) is _DATACLASS_FIELD_INIT_CODE:
+                return _DATACLASS_INITVAR
+            # Without kw_only the decorator would shift positional arguments.
+            if (sys.version_info < (3, 10) and name == 'init'  # pragma: no cover (>=py310)
+                    and _find_archive_caller(2, _DATACLASS_PROCESS_CODE) is not None):
+                return False
+            return super().__getattribute__(name)
+
     class _CatalogDocsField(Field):
         __slots__ = ()
         descriptor: ClassVar[object]
@@ -641,12 +878,46 @@ else:
 class _ArchiveFields(_ArchiveFieldStorage):
     """Expose the underlying dict except while applying an archive layout."""
 
-    def _append_docs(self, position: int) -> Mapping[str, 'Field[object]']:
-        entries = [(name, value) for name, value in self.items() if name != 'docs']
+    def _result_fields(self, snapshot: '_DocumentedSnapshot', owner: type) -> Mapping[str, 'Field[object]']:
+        if _class_member(_class_mro(owner), '__setstate__') is _DATACLASS_SETSTATE:  # pragma: no cover (<py310)
+            # Protocols 0 and 1 can invoke the stock slotted reader before
+            # __new__ has prepared this class. Python 3.10 installs that reader
+            # unconditionally after __init_subclass__. Delegate once, then give
+            # the stock zip(fields(self), state) no further assignments to make.
+            caller = _dataclass_fields_caller()
+            if caller is not None and _archive_frame_code(caller) is _DATACLASS_SETSTATE_CODE:
+                state = cast(Mapping[str, object], caller.f_locals)['state']
+                _DocumentedSnapshot._restore_slotted_snapshot(snapshot, state)
+                return {}
+        # A legacy constructor derives fixed mode. Explicit changes still
+        # pass through replace() as keywords.
+        if (_archive_frame_code(_archive_frame(2)) is _DATACLASS_REPLACE_CODE
+                and not _has_auto_policy(cast('BenchmarkResult', snapshot))):
+            return {name: member for name, member in self.data.items() if not _is_policy_field(member)}
+        return self.data
+
+    def _reader_fields(self, active: _ArchiveSchema, payload: object, omit_docs: bool) -> Mapping[str, 'Field[object]']:
+        """Match a reflective reader's columns to the record saved before auto existed."""
+        members = {k: v for k, v in self.data.items() if not _is_catalog_docs(v)} if omit_docs else self.data
+        if active.omit_policy:
+            return {k: v for k, v in members.items() if k not in active.omit_policy}
+        if active.has_policy or payload is _MISSING:
+            return members
+        policy = {k for k, v in members.items() if _is_policy_field(v)}
+        # Pickle marks projected rows. A consumer may also replay a
+        # current record directly, with an optional version envelope.
+        if not policy or _has_policy_columns(payload, policy, members):
+            return members
+        active.pre_auto = True
+        return {k: v for k, v in members.items() if k not in policy}
+
+    @staticmethod
+    def _append_docs(members: Mapping[str, 'Field[object]'], position: int) -> Mapping[str, 'Field[object]']:
+        entries = [(name, value) for name, value in members.items() if name != 'docs']
         positions = [index for index, (_, value) in enumerate(entries)
                      if cast(object, getattr(value, '_field_type', None)) is _DATACLASS_FIELD]
         index = next(iter(positions[position:]), len(entries))
-        entries.insert(index, ('docs', self['docs']))
+        entries.insert(index, ('docs', members['docs']))
         return dict(entries)
 
     def __get__(
@@ -663,16 +934,42 @@ class _ArchiveFields(_ArchiveFieldStorage):
                     else:
                         waiting.append((reference, annotate))
             _CONSUMER_ANNOTATIONS.set(tuple(waiting))
+        if snapshot is None:
+            # The dataclass decorator merges parents first. Reintroduce consumer
+            # fields at their original declaration position in the child.
+            frame = _archive_frame(1)
+            if frame is not None and _archive_frame_code(frame) is _DATACLASS_PROCESS_CODE:
+                child = cast(Mapping[str, type], frame.f_locals)['cls']
+                overrides = _policy_overrides(child)
+                merged = self.data.copy()
+                for key in _MEASUREMENT_FIELDS:
+                    if key not in merged or not _is_policy_field(merged[key]):
+                        continue
+                    if key in overrides:
+                        del merged[key]
+                    else:
+                        # The original client dataclass's keys must not change.
+                        # In particular, mode would reintroduce a duration the
+                        # client explicitly excluded from ordering and hashing.
+                        merged[key] = copy(merged[key])
+                        merged[key].compare = False
+                        # On 3.8/3.9 copy() sees the decorator's temporary
+                        # init=False. The persistent field must allow replace().
+                        merged[key].init = True
+                return merged
         active = _active_archive_schema()
-        if active is None:
-            if snapshot is not None:
-                docs = _snapshot_dict(snapshot).get('docs')
-                if docs is None:
-                    _LIVE_ARCHIVE_SOURCE.set(ref(snapshot))
-                else:
-                    _LIVE_ARCHIVE_DOCS[id(docs)] = snapshot
-            if _direct_archive_field_read(owner):
-                return self._append_docs(len(self))
+        if active is None and owner is not BenchmarkResult:
+            if 'docs' in self.data and _is_catalog_docs(self['docs']) and _has_archive_reader(owner, direct=True):
+                if snapshot is not None:
+                    docs = _snapshot_dict(snapshot).get('docs')
+                    if docs is None:
+                        _LIVE_ARCHIVE_SOURCE.set(ref(snapshot))
+                    else:
+                        _index_archive_docs(snapshot, docs)
+                if _direct_archive_field_read(owner):
+                    return self._append_docs(self.data, len(self))
+            if snapshot is not None and any(_is_policy_field(member) for member in self.data.values()):
+                return self._result_fields(snapshot, owner)
         # Coverage on Python 3.8 includes the unconsumed exit from any().
         if active is not None and (  # pragma: no branch
             snapshot is active.snapshot
@@ -686,16 +983,18 @@ class _ArchiveFields(_ArchiveFieldStorage):
                 payload = _foreign_archive_payload(frame, active.snapshot)
                 if payload is not _MISSING and payload is not active.payload and payload is not named:
                     legacy, position, named = _live_archive_layout(payload, type(active.snapshot))
-            if (legacy or (named is not None and _mapping_docs(named) is _MISSING)
-                    or (active.foreign_getter and (caller is None or caller is _DATACLASS_GETSTATE_CODE))):
-                return {name: member for name, member in self.items() if not _is_catalog_docs(member)}
+            omit_docs = (legacy or (named is not None and _mapping_docs(named) is _MISSING)
+                         or (active.foreign_getter and (caller is None or caller is _DATACLASS_GETSTATE_CODE)))
+            members = self._reader_fields(active, active.payload if named is None else named, omit_docs)
+            if omit_docs:
+                return members
             if caller is _DATACLASS_ASTUPLE_CODE and caller is not None:
                 active.astuple = True
             if active.source is None:
                 active.source = owner
-            if position is not None:
-                return self._append_docs(position)
-        return self.data
+            return members if position is None else self._append_docs(members, position)
+        # A plain child reads the parent's descriptor before its first allocation.
+        return _inherited_fields(owner) or self.data
 
 
 @contextmanager
@@ -801,25 +1100,33 @@ def _owns_catalog_docs(model: type, catalog: object) -> bool:
     return _class_member(_class_mro(model), 'docs') is catalog and _uses_catalog_docs(model)
 
 
-def _consumer_docs_mutator(
+def _consumer_field_mutator(
     owner: type, catalog: object, method: str, original: FunctionType,
 ) -> object:
     invoke = cast('_SnapshotInvocation', original)
     parent = partial(cast(Callable[[type, '_DocumentedSnapshot'], object], super), owner)
+    writable = {key for key, member in (_declared_schema(owner) or {}).items() if _is_policy_field(member)}
 
-    def consumer_owns_docs(snapshot: '_DocumentedSnapshot', name: str) -> bool:
+    def client_field(snapshot: '_DocumentedSnapshot', name: str) -> bool:
         model = type(snapshot)
-        return (model is not owner and issubclass(type(name), str) and str.__str__(name) == 'docs'
-                and not _owns_catalog_docs(model, catalog))
+        if model is owner or not issubclass(type(name), str):
+            return False
+        key = str.__str__(name)
+        if key == 'docs':
+            return not _owns_catalog_docs(model, catalog)
+        # A plain client subclass may already write its own mode in __init__.
+        # Preserve frozen semantics on the result and on decorated subclasses.
+        return (key in writable and issubclass(owner, BenchmarkResult)
+                and '__dataclass_params__' not in _class_namespace(model))
 
     def assign(self: '_DocumentedSnapshot', name: str, value: object) -> None:
-        if consumer_owns_docs(self, name):
+        if client_field(self, name):
             parent(self).__setattr__(name, value)
         else:
             invoke(self, name, value)
 
     def remove(self: '_DocumentedSnapshot', name: str) -> None:
-        if consumer_owns_docs(self, name):
+        if client_field(self, name):
             parent(self).__delattr__(name)
         else:
             invoke(self, name)
@@ -830,7 +1137,7 @@ def _consumer_docs_mutator(
     return cast(object, update_wrapper(rebound, original))
 
 
-def _prepare_frozen_docs(owner: type, attributes: Mapping[str, object], catalog: object) -> None:
+def _prepare_frozen_fields(owner: type, attributes: Mapping[str, object], catalog: object) -> None:
     with _ARCHIVE_CACHE_LOCK:
         for method in ('__setattr__', '__delattr__'):
             original = attributes.get(method)
@@ -841,14 +1148,13 @@ def _prepare_frozen_docs(owner: type, attributes: Mapping[str, object], catalog:
                 continue
             cells = tuple(id(cast(object, cell.cell_contents)) for cell in function.__closure__ or ())
             if cells == (id(dataclasses.FrozenInstanceError), id(owner)):
-                # Bypass only the catalog's generated field check for a consumer attribute.
-                _CLASS_SETATTR(owner, method, _consumer_docs_mutator(owner, catalog, method, function))
+                # Bypass the generated field check only for a client attribute.
+                _CLASS_SETATTR(owner, method, _consumer_field_mutator(owner, catalog, method, function))
 
 
 def _direct_archive_field_read(owner: type) -> bool:
-    hierarchy = _class_mro(owner)
-    getter = _class_member(hierarchy, '__getstate__')
-    if type(getter) is not _FUNCTION or not issubclass(type(_class_member(hierarchy, '__setstate__')), _ArchiveReader):
+    getter = _class_member(_class_mro(owner), '__getstate__')
+    if type(getter) is not _FUNCTION:
         return False
     return _find_archive_caller(2, cast('_PythonFunction', getter).__code__) is not None
 
@@ -960,6 +1266,42 @@ def _archive_sequence(value: object) -> Optional[Sequence[object]]:
     return None
 
 
+def _has_policy_columns(payload: object, policy: Set[str], members: Mapping[str, 'Field[object]']) -> bool:
+    """Recognize named and full positional records without invoking application code."""
+    columns = [f for f in members.values() if cast(object, getattr(f, '_field_type', None)) is _DATACLASS_FIELD]
+    width = len(columns)
+    inputs = [f.name for f in columns if f.init]
+    pending = [payload]
+    seen: Set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        record = _record_entries(current)
+        if record is not None:
+            keys = {_archive_key(key) for key in dict.keys(record)}
+            if 'benchmark' in keys:
+                return not policy.isdisjoint(keys)
+        else:
+            row = _archive_sequence(current)
+            if row is not None and len(row) >= len(inputs) - len(policy):
+                # Do not search inside a record's samples for other records.
+                if len(row) == width or (len(row) == width + 1 and _archive_scalar(type(row[0]))):
+                    return True
+                # A projection to init fields can have the same width as a
+                # complete legacy row. Check its mode against the request.
+                offset = len(row) - len(inputs)
+                if offset not in (0, 1) or 'mode' not in policy:
+                    return False
+                values = dict(zip(inputs, row[offset:]))
+                mode = values.get('mode')
+                seconds = values.get('measurement_seconds')
+                return _is_auto(mode) or _same_duration(mode, seconds)
+        pending.extend(value for _, value in _archive_children(current) or () if not _archive_scalar(type(value)))
+    return False
+
+
 def _mapping_docs(record: object) -> object:
     entries = _record_entries(record)
     return _MISSING if entries is None else next(
@@ -973,21 +1315,13 @@ def _archive_scalar(kind: type) -> bool:
 
 def _matches_snapshot_fields(snapshot: '_DocumentedSnapshot', record: Mapping[str, object]) -> bool:
     stored = _snapshot_dict(snapshot)
-    hierarchy = _class_mro(type(snapshot))
     # Equal translations are common across observations of the same workload.
     # Compare copied scalar fields without calling consumer getters or equality hooks.
     for name, value in record.items():
         kind = type(value)
         if not _archive_scalar(kind):
             continue
-        original = stored.get(name, _MISSING)
-        if original is _MISSING:
-            member = _class_member(hierarchy, name)
-            if type(member) is MemberDescriptorType:
-                try:
-                    original = cast(object, member.__get__(snapshot))
-                except AttributeError:
-                    continue
+        original = _stored_value(snapshot, stored, name)
         if type(original) is kind and original is not value and original != value:
             return False
     return True
@@ -1191,13 +1525,40 @@ def _has_docs_parameter(initializer: object) -> bool:
     return 'docs' in code.co_varnames[code.co_posonlyargcount:code.co_argcount + code.co_kwonlyargcount]
 
 
+def _initializer_functions(initializer: object) -> Iterator['_PythonFunction']:
+    # A tracing decorator can refer to the original constructor through a
+    # closure or a module global without publishing __wrapped__.
+    for function in _wrapped_functions(initializer):
+        yield function
+        if function.__code__.co_flags & CO_VARKEYWORDS:
+            for cell in cast(FunctionType, function).__closure__ or ():
+                yield from _wrapped_functions(cast(object, getattr(cell, 'cell_contents', None)))
+            if function is cast(object, _init_result):
+                continue  # The library's own delegate already implements the adapter.
+            namespace = cast(Mapping[str, object], cast(FunctionType, function).__globals__)
+            for name in function.__code__.co_names:
+                yield from _wrapped_functions(namespace.get(name))
+
+
+def _generated_initializer(initializer: object) -> Optional['_PythonFunction']:
+    for generated in _initializer_functions(initializer):
+        code = generated.__code__
+        if code.co_filename != '<string>':
+            continue
+        names = code.co_freevars
+        if 'BUILTINS' in names or '__dataclass_builtins_object__' in names:
+            return generated
+    return None
+
+
 def _needs_docs_adapter(initializer: object) -> bool:
     function = cast('_PartialMethod', initializer).func if type(initializer) is _PARTIAL_METHOD else initializer
     if type(function) is not _FUNCTION:
         return False
     target = cast(object, unwrap(cast('_SnapshotInvocation', function), stop=_has_docs_parameter))
     return (type(target) is _FUNCTION and not _has_docs_parameter(target)
-            and not cast('_PythonFunction', target).__code__.co_flags & CO_VARKEYWORDS)
+            and (not cast('_PythonFunction', target).__code__.co_flags & CO_VARKEYWORDS
+                 or _generated_initializer(target) is not None))
 
 
 class _ReplayInitializer:
@@ -1211,17 +1572,52 @@ class _ReplayInitializer:
             declaring_type = cast(type, snapshot) if issubclass(type(snapshot), _TYPE) else owner
             initializer = _class_member(_parents_after(declaring_type, '__init__', self), '__init__')
         bound = _bind_snapshot_attribute(initializer, snapshot, owner)
+        if snapshot is None and issubclass(owner, BenchmarkResult) and type(bound) is _FUNCTION:
+            # Parent.__init__(self, ...) must use the same adapter as super().
+            bind = self.__get__
+
+            @wraps(cast('_SnapshotInvocation', bound))
+            def unbound(self: '_DocumentedSnapshot', *args: object, **kwargs: object) -> object:
+                invoke = cast('_SnapshotInvocation', bind(self, type(self)))
+                return invoke(*args, **kwargs)
+
+            # getfullargspec does not follow __wrapped__, even for a
+            # generated initializer that accepted positional client fields.
+            unbound.__signature__ = signature(cast('_SnapshotInvocation', bound))  # type: ignore[attr-defined]
+            return unbound
         if snapshot is None or _PENDING_REPLAYS.get(id(snapshot)) is not snapshot:
-            return bound
+            # A user-defined __setstate__ may delegate to the generated
+            # constructor after pickle has consumed the pending allocation.
+            active = _active_archive_schema()
+            if (active is None or active.snapshot is not snapshot or active.payload is _MISSING
+                    or not isinstance(snapshot, BenchmarkResult)):
+                return bound
         init = cast('_SnapshotInvocation', bound)
 
         def initialize(*args: object, **kwargs: object) -> object:
             _PENDING_REPLAYS.pop(id(snapshot), None)
-            if inherited and not _needs_docs_adapter(initializer):
+            catalog = _uses_catalog_docs(owner)
+            if catalog and inherited and not _needs_docs_adapter(initializer):
                 return init(*args, **kwargs)
-            docs = cast(Optional[Mapping[str, str]], kwargs.pop('docs', None))
-            result = init(*args, **kwargs)
-            if result is None and (docs is not None or _class_member(_class_mro(type(snapshot)), '__init__') is self):
+            # Field metadata also survives a reload that replaces the base type.
+            record = cast('BenchmarkResult', snapshot)
+            keys = _measurement_keys(record)
+            policy = _restore_measurement_fields(record, kwargs, keys) if keys or 'measurement_seconds' in kwargs else ()
+            docs = cast(Optional[Mapping[str, str]], kwargs.pop('docs', None)) if catalog else None
+            # A generated constructor can call post-init before returning.
+            # Limit its normalization to fields not already supplied by the client.
+            if policy != keys:
+                token = _INIT_FIELDS.set((ref(record), policy))
+                try:
+                    result = init(*args, **kwargs)
+                finally:
+                    _INIT_FIELDS.reset(token)
+            else:
+                result = init(*args, **kwargs)
+            if result is None and policy and not _has_normalized_post_init(owner, initializer):
+                _finish_measurement_fields(record, policy)
+            if (result is None and catalog
+                    and (docs is not None or _class_member(_class_mro(type(snapshot)), '__init__') is self)):
                 _set_serialized_docs(snapshot, docs)
             return result
 
@@ -1352,37 +1748,71 @@ def _restore_archive(
     state_key = _archive_state_key(hook) if kwargs and not args else ''
     state = args[0] if args else kwargs.get(state_key)
     active = _active_archive_schema()
+    wrapped = type(state) is _ConsumerArchiveState or type(state) is _CatalogArchiveState
+    payload = cast(Union[_ConsumerArchiveState, _CatalogArchiveState], state).payload if wrapped else state
+    tagged = type(payload) is _PolicyRecord
+    if tagged:
+        payload = cast(_PolicyRecord, payload).data
     if type(state) is _ConsumerArchiveState:
-        legacy, position, named = False, state.docs_position, None
+        legacy, position, named = state.docs_position is None, state.docs_position, None
         if state.named_path is not None:
-            named = _archive_named_record(state.payload, state.named_path)
+            named = _archive_named_record(payload, state.named_path)
             if named is None:
-                _, _, named = _live_archive_layout(state.payload, type(snapshot))
+                _, _, named = _live_archive_layout(payload, type(snapshot))
             legacy = named is None
     elif type(state) is _CatalogArchiveState:
         legacy, position, named = True, None, None
     elif (active is not None and active.snapshot is snapshot and not active.legacy
           and (active.named is None or active.payload is state or active.named is state)):
         legacy, position, named = False, active.docs_position, active.named
+    elif not _has_archive_reader(type(snapshot), direct=True):
+        # Late hooks on custom allocators exchange the public fields directly.
+        # Tagged pickle records above still carry their own column layout.
+        legacy, position, named = False, None, None
     else:
         legacy, position, named = _live_archive_layout(state, type(snapshot))
-    payload = state.payload if type(state) is _ConsumerArchiveState or type(state) is _CatalogArchiveState else state
-    with _archive_schema(snapshot, legacy=legacy, layout=(position, named), payload=payload):
-        if type(state) is _ConsumerArchiveState or type(state) is _CatalogArchiveState:
+    with _archive_schema(snapshot, legacy=legacy, layout=(position, named), payload=payload) as scope:
+        assert scope is not None  # The reader always supplies a snapshot.
+        scope.has_policy = tagged or (active is not None and active.snapshot is snapshot and active.has_policy)
+        if wrapped:
             if args:
                 restored = hook(payload, *args[1:], **kwargs)
             else:
                 restored = hook(**{**kwargs, state_key: payload})
             if type(state) is _CatalogArchiveState:
                 _snapshot_dict(snapshot).setdefault('docs', state.docs)
-            return restored
-        return hook(*args, **kwargs)
+        else:
+            restored = hook(*args, **kwargs)
+    _restore_legacy_measurement(snapshot, scope)
+    return restored
+
+
+def _restore_legacy_measurement(snapshot: '_DocumentedSnapshot', scope: _ArchiveSchema) -> None:
+    if scope.pre_auto and isinstance(snapshot, BenchmarkResult):
+        keys = _measurement_keys(snapshot)
+        _restore_measurement_fields(snapshot, {name: None for name in keys}, keys)
+        _finish_measurement_fields(snapshot)
+
+
+def _restore_result_dict(snapshot: 'BenchmarkResult', state: object) -> None:
+    """Apply default pickle state, restoring omitted fixed fields for vars()."""
+    parts = _archive_state_parts(state)
+    stored = _snapshot_dict(snapshot)
+    if parts[0] is not None:
+        stored.update(cast(Dict[str, object], parts[0]))
+    if len(parts) == 2 and parts[1] is not None:
+        for name, value in cast(Dict[str, object], parts[1]).items():
+            setattr(snapshot, name, value)
+    if 'measurement_seconds' in stored:
+        for key in _measurement_keys(snapshot):
+            stored.setdefault(key, stored['measurement_seconds'] if key == 'mode' else None)
 
 
 class _ArchiveReader:
-    def __init__(self, setter: object, prepare: Optional[Callable[[type], None]] = None) -> None:
+    def __init__(self, setter: object, prepare: Optional[Callable[[type], None]] = None, *, public_layout: bool = False) -> None:
         self._setter = setter
         self._prepare = prepare
+        self.public_layout = public_layout
         if setter is not None:
             self.__wrapped__ = setter
 
@@ -1408,9 +1838,12 @@ class _ArchiveReader:
 
     def _read(self, setter: object, snapshot: Optional['_DocumentedSnapshot'], owner: type) -> object:
         if setter is _MISSING:
+            if isinstance(snapshot, BenchmarkResult) and not _snapshot_dict(snapshot):
+                return partial(_restore_result_dict, snapshot)
             raise AttributeError('__setstate__')
         bound = _bind_snapshot_attribute(setter, snapshot, owner)
-        if snapshot is None or not callable(bound) or not _uses_catalog_docs(owner):
+        if (snapshot is None or not callable(bound) or not _has_archive_reader(owner)
+                or not (_uses_catalog_docs(owner) or issubclass(owner, BenchmarkResult))):
             return bound
         if type(bound) is _METHOD:
             reader: object = _adapt_archive_method(cast('_SnapshotMethod', bound), snapshot)
@@ -1491,17 +1924,164 @@ class _InheritedConsumerDocs:
         _update_snapshot_attribute(snapshot, 'docs', self._member(type(snapshot)), '__delete__')
 
 
+def _policy_overrides(cls: type) -> Dict[str, object]:
+    """Find client fields on either side of the result base, including hand-written slots."""
+    overrides: Dict[str, object] = {}
+    result_base = _result_base(cls)
+    for base in _class_mro(cls):
+        if base is result_base:
+            continue
+        namespace = _class_namespace(base)
+        schema = _declared_schema(base) or {}
+        for key in _MEASUREMENT_FIELDS:
+            if base is not cls and key in schema and _is_policy_field(schema[key]):
+                continue  # A generated slot may simply carry the inherited policy.
+            if key in namespace or (base is not cls and key in schema) or _declares_annotation(base, key):
+                overrides.setdefault(key, namespace.get(key, _MISSING))
+    return overrides
+
+
+def _has_normalized_post_init(owner: type, initializer: object) -> bool:
+    # A generated initializer calls post-init after setting all fields. Never
+    # overwrite client changes made after the hook observed normalized data.
+    generated = _generated_initializer(initializer)
+    return (generated is not None and '__post_init__' in generated.__code__.co_names
+            and cast(object, getattr(_class_member(_class_mro(owner), '__post_init__'), '_benchset_normalized', False)) is True)
+
+
+def _preserve_client_arguments(cls: type) -> None:
+    """Filter a fixed export before a handwritten constructor binds client keywords."""
+    initializer = _class_namespace(cls).get('__init__')
+    if type(initializer) is not _FUNCTION:
+        return
+    code = cast('_PythonFunction', initializer).__code__
+    names = code.co_varnames[max(1, code.co_posonlyargcount):code.co_argcount + code.co_kwonlyargcount]
+    if not any(key in names for key in _MEASUREMENT_FIELDS):
+        return
+    init = cast('_SnapshotInvocation', initializer)
+    original = signature(init)
+    parameters = original.parameters
+    schema: Dict[str, Union[Field[object], _ClientArgument]] = {}
+    for name in _MEASUREMENT_FIELDS:
+        parameter = parameters.get(name)
+        if parameter is None:
+            schema[name] = _result_fields[name]
+        else:
+            default = cast(object, parameter.default)
+            annotation = cast(object, parameter.annotation)
+            schema[name] = _ClientArgument(name, type(default) if annotation is parameter.empty else annotation, default)
+
+    @wraps(init, assigned=_HOOK_ATTRIBUTES)
+    def initialize(*args: object, **kwargs: object) -> object:
+        _adapt_result_row(schema, kwargs)
+        return init(*args, **kwargs)
+
+    initialize.__signature__ = original  # type: ignore[attr-defined]
+    _CLASS_SETATTR(cls, '__init__', initialize)
+
+
+def _preserve_client_fields(cls: type) -> None:
+    """Keep client-owned attributes out of generated and inherited initializers."""
+    inherited = _class_member(_class_mro(cls), '__dataclass_fields__')
+    result_base = _result_base(cls)
+    if inherited is _MISSING or result_base is None:
+        return
+    _preserve_client_arguments(cls)
+    post_init = _class_member(_class_mro(cls), '__post_init__')
+    if type(post_init) is _FUNCTION and not cast(object, getattr(post_init, '_benchset_normalized', False)):
+        validate = cast('_SnapshotInvocation', post_init)
+
+        @wraps(validate, assigned=_HOOK_ATTRIBUTES)
+        def normalized(self: 'BenchmarkResult', *args: object, **kwargs: object) -> object:
+            active = _INIT_FIELDS.get()
+            keys = active[1] if active is not None and active[0]() is self else _measurement_keys(self)
+            # Only the outermost hook owns normalization. A call to
+            # super().__post_init__ must retain values already computed.
+            if 'mode' not in keys or _class_member(_class_mro(type(self)), '__post_init__') is not normalized:
+                return validate(self, *args, **kwargs)
+            _finish_measurement_fields(self, keys)
+            previous = self.mode
+            outcome = validate(self, *args, **kwargs)
+            # Only a newly computed duration needs syncing. Other fields
+            # assigned by the client hook belong to that client.
+            if self.mode is previous and not _is_auto(previous):
+                object.__setattr__(self, 'mode', cast(object, getattr(self, 'measurement_seconds', None)))
+            return outcome
+
+        normalized._benchset_normalized = True  # type: ignore[attr-defined]
+        _CLASS_SETATTR(cls, '__post_init__', normalized)
+    overrides = _policy_overrides(cls)
+    if not overrides:
+        return
+    for key, member in overrides.items():
+        # Re-expose a mixin descriptor shadowed by a new base class default.
+        if member is not _MISSING and _class_member(_class_mro(cls), key) is _class_namespace(result_base)[key]:
+            _CLASS_SETATTR(cls, key, member)
+    for base in _class_mro(cls)[1:]:
+        schema = _class_namespace(base).get('__dataclass_fields__')
+        if type(schema) is dict and issubclass(base, result_base):
+            _CLASS_SETATTR(base, '__dataclass_fields__', _ArchiveFields(schema))
+    schema = cast(Mapping[str, 'Field[object]'], inherited)
+    # Decorators such as Pydantic check the class namespace to distinguish
+    # declared dataclasses from plain descendants. Defer installing the
+    # filtered map until we know that no decorator supplied its own.
+    _CLASS_SETATTR(cls, '_benchset_inherited_fields', {
+        name: member for name, member in schema.items() if name not in overrides or not _is_policy_field(member)
+    })
+
+
+def _prepare_result_repr(owner: type, schema: Mapping[str, 'Field[object]']) -> None:
+    """Keep inherited repr from reading a client property or an uninitialized slot."""
+    if '__repr__' in _class_namespace(owner):
+        return
+    hidden = {name for name in _MEASUREMENT_FIELDS if name not in schema or not _is_policy_field(schema[name])}
+    if not hidden:
+        return
+    parent = next(base for base in _class_mro(owner)[1:] if '__repr__' in _class_namespace(base))
+    method = _class_namespace(parent)['__repr__']
+    for function in _wrapped_functions(method):
+        code = function.__code__
+        if code.co_filename == '<string>' and not hidden.isdisjoint(code.co_names):
+            # Reuse the standard recursion guard and the parent's repr flags.
+            members = cast(Tuple['Field[object]', ...], fields(parent))
+            columns = [(f.name, object) for f in members if f.repr and not _is_policy_field(f)]
+            adapter = dataclasses.make_dataclass('_Display', columns, init=False, eq=False)
+            _CLASS_SETATTR(owner, '__repr__', _class_namespace(adapter)['__repr__'])
+            break
+
+
 class _DocumentedSnapshot:
     __slots__ = ()
     benchmark: str
 
-    if not TYPE_CHECKING:  # pragma: no branch
+    if TYPE_CHECKING:  # pragma: no cover
+        @staticmethod
+        def _restore_slotted_snapshot(snapshot: '_DocumentedSnapshot', state: object) -> None: ...
+    else:
         docs = _SnapshotDocs()
 
         def __init_subclass__(cls, **kwargs: object) -> None:
             super().__init_subclass__(**kwargs)
             if '__dataclass_fields__' not in _class_namespace(cls):
                 __class__._preserve_consumer_docs(cls)
+                _preserve_client_fields(cls)
+                allocator = _class_member(_class_mro(cls), '__new__')
+                if (type(allocator) is staticmethod and type(allocator.__func__) is _FUNCTION
+                        and issubclass(cls, BenchmarkResult)
+                        and not getattr(allocator.__func__, '_benchset_allocator', False)):
+                    # Custom allocators may go straight to object.__new__.
+                    original = allocator.__func__
+
+                    @wraps(original, assigned=_HOOK_ATTRIBUTES)
+                    def allocate(model, *args, **kwargs):
+                        snapshot = original(model, *args, **kwargs)
+                        if id(snapshot) not in _PENDING_REPLAYS and issubclass(type(snapshot), model):
+                            __class__._prepare_snapshot_type(model, public_layout=True)
+                            __class__._prepare_instance(model, snapshot, args, kwargs)
+                        return snapshot
+
+                    allocate._benchset_allocator = True
+                    type.__setattr__(cls, '__new__', staticmethod(allocate))
             __class__._prepare_snapshot_type(cls, creating_class=True)
 
         @classmethod
@@ -1509,7 +2089,69 @@ class _DocumentedSnapshot:
             # TypeAdapter can read the schema before any snapshot has been allocated.
             __class__._prepare_snapshot_type(cls)
             inherited = getattr(super(), '__get_pydantic_core_schema__', None)
-            return handler(source) if inherited is None else inherited(source, handler)
+            schema = handler(source) if inherited is None else inherited(source, handler)
+            # Keep client validators outside the decoder, including their refs.
+            wrappers = []
+            while type(schema) is dict and schema.get('type') in ('function-after', 'function-wrap'):
+                wrappers.append(schema)
+                schema = schema['schema']
+            if issubclass(cls, BenchmarkResult) and type(schema) is dict and schema.get('type') == 'dataclass':
+                if cls is not BenchmarkResult:
+                    # Export measurement inputs even when a client replaced
+                    # the field's value in its own constructor or post-init.
+                    arguments = schema['schema']
+                    while arguments.get('type') == 'function-before':
+                        arguments = arguments['schema']
+                    for member in arguments.get('fields', ()):
+                        if _is_policy_field(cls.__dataclass_fields__[member['name']]):
+                            field_schema = member['schema']
+                            if member['name'] == 'mode' and schema.get('post_init'):
+                                # Pydantic validates replace() before the hook
+                                # can recompute the previous instance's label.
+                                field_schema['schema'] = {'type': 'union', 'choices': [
+                                    {'type': 'is-instance', 'cls': Enum}, {'type': 'str'}, field_schema['schema'],
+                                ]}
+                            field_schema.setdefault('serialization', {
+                                'type': 'function-plain', 'is_field_serializer': True, 'info_arg': True,
+                                'function': __class__._serialize_measurement,
+                            })
+                    if any(name not in cls.__dataclass_fields__ or not _is_policy_field(cls.__dataclass_fields__[name])
+                           for name in _MEASUREMENT_FIELDS):
+                        schema['schema'] = {
+                            'type': 'function-before', 'schema': schema['schema'],
+                            'function': {'type': 'no-info', 'function': cls._prepare_validation_row},
+                        }
+                if not schema.get('post_init'):
+                    # Pydantic skips __init__. Shared references must also
+                    # point to the validator when a model has several results.
+                    inner = dict(schema)
+                    schema = {'type': 'function-wrap', 'schema': inner, 'ref': inner.pop('ref', None),
+                              'function': {'type': 'no-info', 'function': _normalize_measurement}}
+            for wrapper in reversed(wrappers):
+                schema = {**wrapper, 'schema': schema}
+            return schema
+
+        @classmethod
+        def _prepare_validation_row(cls, value):
+            # TypeAdapter supplies dictionaries. A validated constructor
+            # wraps its arguments in pydantic_core.ArgsKwargs.
+            if isinstance(value, dict):
+                row = dict(value)
+                _adapt_result_row(cls.__dataclass_fields__, row)
+                return row
+            if type(value).__name__ == 'ArgsKwargs' and type(value).__module__.startswith('pydantic_core') and value.kwargs:
+                row = value.kwargs.copy()
+                _adapt_result_row(cls.__dataclass_fields__, row)
+                return type(value)(value.args, row)
+            return value
+
+        @staticmethod
+        def _serialize_measurement(snapshot, value, info):
+            if info.field_name == 'mode':
+                return 'auto' if _has_auto_policy(snapshot) else snapshot.measurement_seconds
+            if info.field_name == 'target_met':
+                return value if type(value) is bool else None
+            return value if type(value) in (float, int) else None
 
         @staticmethod
         def _allocate_snapshot(snapshot_type, /, *args: object, **kwargs: object) -> '_DocumentedSnapshot':
@@ -1517,29 +2159,47 @@ class _DocumentedSnapshot:
             __class__._prepare_snapshot_type(snapshot_type)
             allocate = super().__new__
             snapshot = allocate(snapshot_type) if allocate is object.__new__ else allocate(snapshot_type, *args, **kwargs)
+            __class__._prepare_instance(snapshot_type, snapshot, args, kwargs)
+            return snapshot
+
+        @staticmethod
+        def _prepare_instance(snapshot_type, snapshot, args, kwargs):
             # A consumer allocator can pass only the class to super().__new__.
             model = type(snapshot)
             needs_replay = 'docs' in kwargs or (
                 snapshot_type is not Progress and snapshot_type is not BenchmarkResult
                 and _allocator_replay_requested(snapshot_type)
             )
-            if (needs_replay or __class__._has_generated_initializer(model, no_arguments=not (args or kwargs))) and any(  # pragma: no branch
+            # A custom __init__ can forward to a generated parent via super().
+            # Adapt that initializer directly so the wrapper retains its own arguments.
+            generated = __class__._has_generated_initializer(
+                model, no_arguments=not (args or kwargs or issubclass(model, BenchmarkResult)),
+            )
+            adapter = model
+            if not generated and issubclass(model, BenchmarkResult) and model is not BenchmarkResult:
+                for base in _class_mro(model)[1:]:
+                    if issubclass(base, BenchmarkResult) and __class__._has_generated_initializer(base, no_arguments=False):
+                        adapter = base
+                        generated = True
+                        break
+            if (needs_replay or generated) and any(  # pragma: no branch
                 base is snapshot_type for base in _class_mro(model)
             ):
-                if __class__._prepare_replay_initializer(model):
+                if __class__._prepare_replay_initializer(adapter):
                     # Pickle can allocate with the same keyword and apply state instead of initializing.
                     with _ARCHIVE_CACHE_LOCK:
                         if _class_member(_class_mro(model), '__setstate__') is _MISSING:
                             type.__setattr__(model, '__setstate__', _ArchiveReader(None))
                         _PENDING_REPLAYS[id(snapshot)] = snapshot
-            return snapshot
 
         # Inspect should describe the initializer rather than our internal allocation hook.
         __new__ = staticmethod(_allocate_snapshot.__func__.__call__)
 
         @staticmethod
         def _prepare_replay_initializer(snapshot_type: type) -> bool:
-            if not _uses_catalog_docs(snapshot_type):
+            catalog = _uses_catalog_docs(snapshot_type)
+            if not catalog and not (issubclass(snapshot_type, BenchmarkResult)
+                                    and __class__._has_generated_initializer(snapshot_type, no_arguments=False)):
                 return False
             hierarchy = _class_mro(snapshot_type)
             local = _class_namespace(snapshot_type).get('__init__', _MISSING)
@@ -1552,7 +2212,7 @@ class _DocumentedSnapshot:
             for owner, local, initializer in candidates:
                 if type(initializer) is _ReplayInitializer:
                     return True
-                if _needs_docs_adapter(initializer):
+                if not catalog or _needs_docs_adapter(initializer):
                     with _ARCHIVE_CACHE_LOCK:
                         current = _class_member(_class_mro(owner), '__init__')
                         if current is not initializer:
@@ -1566,12 +2226,10 @@ class _DocumentedSnapshot:
             initializer = _class_member(_class_mro(model), '__init__')
             if type(initializer) is _ReplayInitializer:
                 initializer = _CLASS_GETATTRIBUTE(model, '__init__')
-            if type(initializer) is not _FUNCTION:
+            generated = _generated_initializer(initializer)
+            if generated is None:
                 return False
-            generated = cast(FunctionType, initializer)
             code = generated.__code__
-            if code.co_filename != '<string>' or not {'BUILTINS', '__dataclass_builtins_object__'}.intersection(code.co_freevars):
-                return False
             return not no_arguments or (code.co_argcount <= 1 + len(generated.__defaults__ or ())
                                         and code.co_kwonlyargcount <= len(generated.__kwdefaults__ or {}))
 
@@ -1579,6 +2237,23 @@ class _DocumentedSnapshot:
         def _allocate_archived_snapshot(snapshot_type: type, base: type, state: object) -> object:
             __class__._prepare_snapshot_type(snapshot_type)
             return _COPYREG_RECONSTRUCTOR(snapshot_type, base, state)
+
+        @staticmethod
+        def _compact_state(snapshot, reduction, omit):
+            if omit and len(reduction) > 2 and type(reduction[2]) is dict:
+                # An old reader can forward vars(self) to its constructor.
+                # Recognize a shallow projection of the record by identity.
+                # Do not discard renamed or transformed client values.
+                state = reduction[2]
+                stored = _snapshot_dict(snapshot)
+                if state is stored or ('benchmark' in state and 'measurement_seconds' in state and all(
+                    type(k) is str and stored.get(k, _MISSING) is v for k, v in state.items()
+                )):
+                    # A vars() writer already included post-init labels before auto.
+                    saved = {k: v for k, v in state.items()
+                             if k not in omit or v is not (state.get('measurement_seconds', _MISSING) if k == 'mode' else None)}
+                    return (*reduction[:2], saved, *reduction[3:])
+            return reduction
 
         def __reduce_ex__(self, protocol: int, /) -> object:  # noqa: PLR0911 - keep the stock reduction for each unsupported state
             if id(self) in _INFERRED_DOCS:
@@ -1589,23 +2264,37 @@ class _DocumentedSnapshot:
             model = type(self)
             __class__._prepare_snapshot_type(model)
             hierarchy = _class_mro(model)
+            if not __class__._stock_reduction(hierarchy):
+                return reduce(protocol)
             setter = _class_member(hierarchy, '__setstate__')
             reader = cast(_ArchiveReader, setter).resolve(model) if issubclass(type(setter), _ArchiveReader) else _MISSING
-            managed = setter is __class__._restore_slotted_snapshot or reader is not _MISSING
-            if not managed or not __class__._stock_reduction(hierarchy):
-                return reduce(protocol)
-            namespaces = tuple(map(_class_namespace, hierarchy))
-            getters = tuple(attrs['__getstate__'] for attrs in namespaces if '__getstate__' in attrs)
-            getter = next(iter(getters), None)
-            if getter is _OBJECT_GETSTATE:
+            policy, omit = _archive_policy(self, client_reader=type(reader) is _FUNCTION)
+            managed = (setter is __class__._restore_slotted_snapshot or reader is not _MISSING
+                       or (setter is not _MISSING and setter is _DATACLASS_SETSTATE))
+            if not managed:
+                return __class__._compact_state(self, reduce(protocol), omit)
+            if not _uses_catalog_docs(model):
+                if omit:
+                    with _archive_schema(self, legacy=False) as schema:
+                        schema.omit_policy = omit
+                        return __class__._compact_state(self, reduce(protocol), omit)
+                reduction = reduce(protocol)
+                if policy and type(reader) is _FUNCTION and len(reduction) > 2 and reduction[2] is not None:
+                    return (*reduction[:2], _ConsumerArchiveState(_PolicyRecord(reduction[2])), *reduction[3:])
+                return reduction
+            getters = tuple(attrs['__getstate__'] for attrs in map(_class_namespace, hierarchy) if '__getstate__' in attrs)
+            if (getter := next(iter(getters), None)) is _OBJECT_GETSTATE:
                 # Pickle can apply default state itself when a descriptor needs attributes from that state.
-                return reduce(protocol)
+                return __class__._compact_state(self, reduce(protocol), omit)
             stock = getter is __class__._save_slotted_snapshot
             foreign = any(parent is _DATACLASS_GETSTATE for parent in getters[1:])
             _, names = _catalog_field_layout(model)
+            if omit:
+                names = tuple(name for name in names if name not in omit)
             with _archive_schema(self, legacy=stock, stock=stock, foreign_getter=foreign,
                                  layout=(len(names) - 1, None)) as schema:
-                reduction = reduce(protocol)
+                schema.omit_policy = omit
+                reduction = __class__._compact_state(self, reduce(protocol), omit)
             if type(reduction) is not tuple or len(reduction) < 3 or reduction[2] is None:
                 return reduction
             if protocol < 2 and reduction[0] is _COPYREG_RECONSTRUCTOR:
@@ -1626,16 +2315,18 @@ class _DocumentedSnapshot:
                     and 0 < len(payload) < len(source_names)
                     and _snapshot_owns_docs(self, payload[-1], astuple=schema.astuple)):
                 # Keep the projected data columns for the consumer's reader and restore docs separately.
-                return (*reduction[:2], _CatalogArchiveState(payload[:-1], payload[-1]), *reduction[3:])
+                data = _PolicyRecord(payload[:-1]) if policy else payload[:-1]
+                return (*reduction[:2], _CatalogArchiveState(data, payload[-1]), *reduction[3:])
 
             def doc_sources(value: object) -> Iterable['_DocumentedSnapshot']:
                 if _snapshot_owns_docs(self, value, astuple=schema.astuple or schema.read_docs):
                     yield self
 
             recorded, named_path = _archive_layout(contents, names, position, doc_sources, snapshot=self)
-            if not recorded:
+            if not recorded and not (policy and type(reader) is _FUNCTION):
                 return reduction
-            state = _ConsumerArchiveState(payload, position if named_path is None else None, named_path)
+            data = _PolicyRecord(payload) if policy else payload
+            state = _ConsumerArchiveState(data, position if recorded and named_path is None else None, named_path)
             return (*reduction[:2], state, *reduction[3:])
 
         @staticmethod
@@ -1662,7 +2353,7 @@ class _DocumentedSnapshot:
                     continue
                 if inherited is None or inherited[1] is member:
                     inherited = (origin, member)
-            if (inherited is not None and not _declares_docs_annotation(snapshot_type)
+            if (inherited is not None and not _declares_annotation(snapshot_type)
                     and not issubclass(type(local), Field)):
                 projection = _InheritedConsumerDocs(catalog_docs, inherited, local)
                 type.__setattr__(snapshot_type, 'docs', projection)
@@ -1753,7 +2444,7 @@ class _DocumentedSnapshot:
         def _save_slotted_snapshot(snapshot: '_DocumentedSnapshot') -> object:  # pragma: no cover (<py310)
             active = _active_archive_schema()
             with _archive_schema(snapshot):
-                state = [getattr(snapshot, member.name) for member in fields(snapshot) if not _is_catalog_docs(member)]
+                values = {f.name: getattr(snapshot, f.name) for f in fields(snapshot) if not _is_catalog_docs(f)}
             if active is not None and active.snapshot is snapshot and active.stock and __class__._owns_docs(snapshot):
                 # A consumer can return the same list from a wrapping getter and still exclude docs.
                 hierarchy = _class_mro(type(snapshot))
@@ -1761,8 +2452,10 @@ class _DocumentedSnapshot:
                     access = _class_member(hierarchy, '__getattribute__')
                     if (access is object.__getattribute__
                             or _called_by_stock_reducer(__class__.__reduce_ex__.__code__)):
-                        return _CatalogArchiveState(state, snapshot.docs)
-            return state
+                        for key in active.omit_policy:
+                            del values[key]
+                        return _CatalogArchiveState(list(values.values()), snapshot.docs)
+            return list(values.values())
 
         @staticmethod
         def _restore_slotted_snapshot(  # pragma: no cover (<py310)
@@ -1777,9 +2470,15 @@ class _DocumentedSnapshot:
             position = state.docs_position if custom else (
                 active.docs_position if active is not None and active.snapshot is snapshot else None
             )
-            with _archive_schema(snapshot, legacy=legacy, layout=(position, None)):
+            # Let the same reader as for client hooks remove omitted columns
+            # before positioning docs. Its index refers to the saved row.
+            with _archive_schema(snapshot, legacy=legacy, layout=(position, None), payload=payload) as scope:
+                scope.has_policy = type(payload) is _PolicyRecord
+                if scope.has_policy:
+                    payload = payload.data
                 for member, value in zip(fields(snapshot), payload):
                     object.__setattr__(snapshot, member.name, value)
+            _restore_legacy_measurement(snapshot, scope)
             if stock and __class__._owns_docs(snapshot):
                 object.__setattr__(snapshot, 'docs', state.docs)
 
@@ -1788,25 +2487,37 @@ class _DocumentedSnapshot:
             return _owns_catalog_docs(type(snapshot), _class_namespace(__class__)['docs'])
 
         @staticmethod
-        def _prepare_snapshot_type(snapshot_type: type, *, creating_class: bool = False) -> None:
-            if not creating_class and (snapshot_type is Progress or snapshot_type is BenchmarkResult):
-                return
-            hierarchy = _class_mro(snapshot_type)
-            namespaces = tuple(map(_class_namespace, hierarchy))
-            schemas = tuple(map(_declared_schema, hierarchy))
+        def _prepare_fields(hierarchy, namespaces, schemas, creating_class, catalog_docs):
             catalog_classes = []
-            catalog_docs = _class_namespace(__class__)['docs']
             for owner, attributes, schema in zip(hierarchy, namespaces, schemas):
                 if schema is None:
                     continue
                 member = schema.get('docs')
-                if member is None or not _is_catalog_docs(member):
+                catalog = member is not None and _is_catalog_docs(member)
+                is_result = issubclass(owner, BenchmarkResult)
+                if not catalog and not is_result:
                     continue
+                # Preserve client slot order. Adapt only the legacy field layout.
+                if (is_result and type(attributes.get('__dataclass_fields__')) is dict
+                        and (not creating_class or (not catalog and '__slots__' in attributes))):
+                    type.__setattr__(owner, '__dataclass_fields__', _ArchiveFields(schema))
+                if not catalog:
+                    _prepare_frozen_fields(owner, attributes, catalog_docs)
+                    # A client can own docs and still use fields() to replay a
+                    # pre-auto record. Its field order stays entirely its own.
+                    setter = attributes.get('__setstate__')
+                    if type(setter) is _FUNCTION and setter is not _DATACLASS_SETSTATE:
+                        type.__setattr__(owner, '__setstate__', _ArchiveReader(setter, __class__._prepare_snapshot_type))
+                    continue
+                if attributes.get('__setstate__') is _DATACLASS_SETSTATE:  # pragma: no cover (<py310)
+                    type.__setattr__(owner, '__setstate__', __class__._restore_slotted_snapshot)
+                if attributes.get('__getstate__') is _DATACLASS_GETSTATE:  # pragma: no cover (<py310)
+                    type.__setattr__(owner, '__getstate__', __class__._save_slotted_snapshot)
                 catalog_classes.append((owner, attributes, schema))
-                _prepare_frozen_docs(owner, attributes, catalog_docs)
+                _prepare_frozen_fields(owner, attributes, catalog_docs)
                 docs = attributes.get('docs')
                 # Python 3.10+ rebuilds the class when dataclass(slots=True) is set.
-                if (creating_class and owner is snapshot_type and '__slots__' in attributes  # pragma: no cover (<py310)
+                if (creating_class and owner is hierarchy[0] and '__slots__' in attributes  # pragma: no cover (<py310)
                         and next(reversed(schema)) != 'docs'):
                     ordered = dict(schema)
                     ordered['docs'] = ordered.pop('docs')
@@ -1814,16 +2525,22 @@ class _DocumentedSnapshot:
                 if type(docs) is MemberDescriptorType:  # pragma: no cover (<py310)
                     type.__setattr__(owner, 'docs', catalog_docs)
 
-            for name, default, compatible in (
-                ('__getstate__', _DATACLASS_GETSTATE, __class__._save_slotted_snapshot),
-                ('__setstate__', _DATACLASS_SETSTATE, __class__._restore_slotted_snapshot),
-            ):
-                # Cooperative hooks can delegate to a stock hook defined by a snapshot ancestor.
-                for owner, attributes, _ in catalog_classes:
-                    if attributes.get(name) is default:  # pragma: no cover (<py310)
-                        type.__setattr__(owner, name, compatible)
+            return catalog_classes
 
+        @staticmethod
+        def _prepare_snapshot_type(snapshot_type: type, *, creating_class: bool = False, public_layout: bool = False) -> None:
+            if not creating_class and (snapshot_type is Progress or snapshot_type is BenchmarkResult):
+                return
+            if not creating_class and (inherited := _inherited_fields(snapshot_type)) is not None:
+                type.__setattr__(snapshot_type, '__dataclass_fields__', inherited)
+            hierarchy = _class_mro(snapshot_type)
+            namespaces = tuple(map(_class_namespace, hierarchy))
+            schemas = tuple(map(_declared_schema, hierarchy))
+            catalog_docs = _class_namespace(__class__)['docs']
+            catalog_classes = __class__._prepare_fields(hierarchy, namespaces, schemas, creating_class, catalog_docs)
             effective_schema = next((schema for schema in schemas if schema is not None), {})
+            if not creating_class and issubclass(snapshot_type, BenchmarkResult):
+                _prepare_result_repr(snapshot_type, effective_schema)
             if creating_class:
                 # The decorator will merge inherited fields into the new class's own schema.
                 if not catalog_classes:
@@ -1838,6 +2555,10 @@ class _DocumentedSnapshot:
             setters = tuple((owner, attrs['__setstate__']) for owner, attrs in zip(hierarchy, namespaces)
                             if '__setstate__' in attrs)
             provider, setter = next(iter(setters), (snapshot_type, None))
+            # A mixin behind the default result descriptor still provides the
+            # actual reader. Install its adapter only for managed reductions.
+            if provider is BenchmarkResult and len(setters) > 1:
+                provider = setters[1][0]
             stock_getter = getter is __class__._save_slotted_snapshot or getter is _DATACLASS_GETSTATE
             if setter is None or not (stock_getter or __class__._stock_reduction(hierarchy)  # pragma: no branch
                                       or setter is __class__._restore_slotted_snapshot
@@ -1855,7 +2576,7 @@ class _DocumentedSnapshot:
                             target, local = (owner, member) if owned else (snapshot_type, None)
                             wrapper = _ArchiveDataReader if _is_data_descriptor(member) else _ArchiveReader
                             prepare = __class__._prepare_snapshot_type if creating_class else None
-                            type.__setattr__(target, '__setstate__', wrapper(local, prepare))
+                            type.__setattr__(target, '__setstate__', wrapper(local, prepare, public_layout=public_layout))
                 if not creating_class:
                     for owner, attributes, schema in catalog_classes:
                         if type(attributes.get('__dataclass_fields__')) is not _ArchiveFields:
@@ -1933,6 +2654,18 @@ class BenchmarkResult(_DocumentedSnapshot):
     pi_equivalent: Optional[float] = None
     reference_machine: ReferenceMachine = PI_REFERENCE_MACHINE
     reference_run: ReferenceRun = PI_REFERENCE_RUN
+    # The adapter accepts these fields as keywords. Python 3.10 introduced
+    # kw_only for describing them on generated subclass constructors.
+    if TYPE_CHECKING and sys.version_info >= (3, 10):  # pragma: no cover
+        mode: _StoredMode = field(default=DEFAULT_MEASUREMENT_SECONDS, kw_only=True)
+        max_deviation_percent: Optional[float] = field(default=None, kw_only=True)
+        confidence_percent: Optional[float] = field(default=None, kw_only=True)
+        target_met: Optional[bool] = field(default=None, kw_only=True)
+    else:
+        mode: _StoredMode = field(default=DEFAULT_MEASUREMENT_SECONDS, init=False, metadata=_POLICY_METADATA)
+        max_deviation_percent: Optional[float] = field(default=None, init=False, metadata=_POLICY_METADATA)
+        confidence_percent: Optional[float] = field(default=None, init=False, metadata=_POLICY_METADATA)
+        target_met: Optional[bool] = field(default=None, init=False, metadata=_POLICY_METADATA)
     docs: _CatalogDocsValue = field(init=False, repr=False, compare=False, metadata=_DOCS_FIELD_METADATA,
                                     default=_DEFAULT_CATALOG_DOCS)
 
@@ -1944,12 +2677,29 @@ class BenchmarkResult(_DocumentedSnapshot):
             elapsed_seconds: float = 0.0, iterations: int = 0, checksum: int = 0, samples: Tuple[Sample, ...] = (),
             variation_percent: Optional[float] = None, unstable: bool = False, pi_equivalent: Optional[float] = None,
             reference_machine: ReferenceMachine = PI_REFERENCE_MACHINE, reference_run: ReferenceRun = PI_REFERENCE_RUN,
-            *, docs: Optional[Mapping[str, str]] = None,
+            *, mode: Optional[MeasurementMode] = None, max_deviation_percent: Optional[float] = None,
+            confidence_percent: Optional[float] = None, target_met: Optional[bool] = None,
+            docs: Optional[Mapping[str, str]] = None,
         ) -> None: ...
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return _result_key(self) == _result_key(other)
+
+    def __hash__(self) -> int:
+        return hash(_result_key(self))
 
     @property
     def success(self) -> bool:
         return self.status == 'completed'
+
+
+def _result_key(result: object) -> Tuple[object, ...]:
+    # Legacy subclasses may use any policy name for mutable client data.
+    # This also applies when a handwritten method calls super().__hash__().
+    names = _RESULT_KEY if _is_result_base(type(result)) else _LEGACY_KEY
+    return tuple(cast(object, getattr(result, name)) for name in names)
 
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -1979,13 +2729,26 @@ def _accept_serialized_docs(initializer: _Initializer) -> _Initializer:
 
     docs_parameter = signature(initialize, follow_wrapped=False).parameters['docs']
     docs_type = Optional[Mapping[str, str]]
-    annotations = cast(Dict[str, object], initialize.__annotations__)
-    initialize.__annotations__ = {**annotations, 'docs': docs_type}
-    parameters = [*original.parameters.values(), docs_parameter.replace(annotation=docs_type)]
+    annotations = cast(Dict[str, object], initialize.__annotations__).copy()
+    parameters = list(original.parameters.values())
+    if initializer is _init_result:
+        # Advertise the keyword-only parameters handled by _init_result.
+        for name in _MEASUREMENT_FIELDS:
+            member = _result_fields[name]
+            annotations[name] = cast(object, member.type)
+            parameters.append(docs_parameter.replace(name=name, default=member.default, annotation=annotations[name]))
+        # _init_result is the innermost constructor that
+        # accepts the full public record. Stop inspect.unwrap at this layer.
+        _init_result.__signature__ = original.replace(parameters=parameters)  # type: ignore[attr-defined]
+        delattr(_init_result, '__wrapped__')
+    annotations['docs'] = docs_type
+    initialize.__annotations__ = annotations
+    parameters.append(docs_parameter.replace(annotation=docs_type))
     initialize.__signature__ = original.replace(parameters=parameters)  # type: ignore[attr-defined]
     return cast(_Initializer, initialize)
 
 
+_result_fields = cast(Mapping[str, 'Field[object]'], BenchmarkResult.__dataclass_fields__)
 _initialize_result = cast('_ResultInitializer', BenchmarkResult.__init__)
 _RESULT_SIGNATURE = signature(_initialize_result)
 _result_arguments = tuple(_RESULT_SIGNATURE.parameters)[2:]
@@ -2001,7 +2764,54 @@ def _init_result(self: BenchmarkResult, benchmark: str, *args: object, **kwargs:
             kwargs.setdefault('unit', unit)
         if len(args) <= _reference_run_position:
             kwargs.setdefault('reference_run', reference_run)
+    keys = _restore_measurement_fields(self, kwargs, _measurement_keys(self))
     _initialize_result(self, benchmark, *args, **kwargs)
+    _finish_measurement_fields(self, keys)
+
+
+def _normalize_measurement(value: object, validate: Callable[[object], BenchmarkResult]) -> BenchmarkResult:
+    result = validate(value)
+    # Pydantic can return an existing frozen result, including a subclass
+    # inside a suite. Only newly decoded records need defaults.
+    if result is not value:
+        _finish_measurement_fields(result)
+    return result
+
+
+def _finish_measurement_fields(result: BenchmarkResult, keys: Optional[Tuple[str, ...]] = None) -> None:
+    if keys is None:
+        keys = _measurement_keys(result)
+    if 'mode' not in keys:
+        return
+    # A copy may carry a computed label together with the original targets.
+    # An explicit numeric duration always switches back to fixed mode.
+    label = type(result) is not BenchmarkResult and isinstance(result.mode, (str, Enum))
+    if not _is_auto(result.mode) and not (label and _has_auto_policy(result)):
+        object.__setattr__(result, 'mode', cast(object, getattr(result, 'measurement_seconds', None)))
+        # replace() can switch an automatic snapshot to a numeric duration.
+        for key in keys[1:]:
+            if cast(object, getattr(result, key)) is not None:
+                object.__setattr__(result, key, None)
+    else:
+        object.__setattr__(result, 'mode', 'auto')
+        if 'max_deviation_percent' in keys and result.max_deviation_percent is None:
+            object.__setattr__(result, 'max_deviation_percent', DEFAULT_MAX_DEVIATION_PERCENT)
+        if 'confidence_percent' in keys and result.confidence_percent is None:
+            object.__setattr__(result, 'confidence_percent', DEFAULT_CONFIDENCE_PERCENT)
+
+
+class _MeasurementDefault:
+    """Supply missing legacy values without giving a client declaration an inherited default."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __get__(self, snapshot: Optional[BenchmarkResult], owner: type) -> Optional[float]:
+        if owner is not BenchmarkResult and _declares_annotation(owner, self.name):
+            raise AttributeError(self.name)
+        if self.name == 'mode':
+            return DEFAULT_MEASUREMENT_SECONDS if snapshot is None else snapshot.measurement_seconds
+        return None
 
 
 _init_result.__signature__ = _RESULT_SIGNATURE  # type: ignore[attr-defined]
@@ -2010,9 +2820,49 @@ Progress.__init__ = _accept_serialized_docs(Progress.__init__)  # type: ignore[m
 # Leave the inherited lookup in place, with the default recorded in the dataclass schema.
 _CLASS_SETATTR(cast(type, _CatalogDocsField), 'descriptor', _class_namespace(_DocumentedSnapshot)['docs'])
 _CLASS_SETATTR(cast(type, _CatalogDocsField), 'origins', (Progress, BenchmarkResult))
+_CLASS_SETATTR(BenchmarkResult, '_benchset_result_base', BenchmarkResult)
+_RESULT_KEY = tuple(name for name, f in _result_fields.items() if f.compare)
+_LEGACY_KEY = tuple(name for name in _RESULT_KEY if name not in _MEASUREMENT_FIELDS)
+_RESULT_EXPORTS = (
+    (*_MEASUREMENT_FIELDS, *_LEGACY_KEY, 'docs'),  # vars
+    (*_LEGACY_KEY, 'docs', *_MEASUREMENT_FIELDS),  # vars after pickle or copy
+    tuple(_result_fields),  # asdict
+)
 for _model in (BenchmarkResult, Progress):
     cast(Mapping[str, 'Field[object]'], _model.__dataclass_fields__)['docs'].__class__ = _CatalogDocsField
     delattr(_model, 'docs')
+
+
+# Public keyword arguments are handled by the adapter so a generated
+# parent initializer cannot write over a descendant's property.
+for _key in _MEASUREMENT_FIELDS:
+    _CLASS_SETATTR(BenchmarkResult, _key, _MeasurementDefault(_key))
+    _member = _result_fields[_key]
+    _member.__class__ = _MeasurementField
+    if sys.version_info >= (3, 10):  # pragma: no branch — version-specific dataclass support
+        _member.kw_only = True
+    _member.init = True
+_CLASS_SETATTR(BenchmarkResult, '__dataclass_fields__', _ArchiveFields(_result_fields))
+if not TYPE_CHECKING:
+    # Pickle protocols 0 and 1 can bypass __new__. Prepare the schema on first read.
+    _CLASS_SETATTR(BenchmarkResult, '__setstate__', _ArchiveReader(None, _DocumentedSnapshot._prepare_snapshot_type))
+
+
+if not TYPE_CHECKING and sys.version_info < (3, 10):  # pragma: no cover (>=py310)
+    class _ResultSignature:
+        # Advertise adapter keywords on the generated initializer itself,
+        # so getfullargspec keeps self while signature(cls) omits it.
+        def __get__(self, instance, owner):
+            if _DocumentedSnapshot._has_generated_initializer(owner, no_arguments=False):
+                init = owner.__init__
+                if not hasattr(init, '__signature__'):
+                    original = signature(init)
+                    schema = owner.__dataclass_fields__
+                    extra = [p for name, p in signature(BenchmarkResult.__init__).parameters.items()
+                             if name in _MEASUREMENT_FIELDS and name in schema and _is_policy_field(schema[name])]
+                    init.__signature__ = original.replace(parameters=[*original.parameters.values(), *extra])
+
+    _CLASS_SETATTR(BenchmarkResult, '__signature__', _ResultSignature())
 
 
 @dataclass(frozen=True)

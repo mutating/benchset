@@ -24,15 +24,15 @@ pub type SuiteCallback = Option<unsafe extern "C" fn(*const CSuiteProgress, *mut
 pub type ResultCallback = Option<unsafe extern "C" fn(u32, *const Handle, *mut c_void) -> u32>;
 pub type ConfigCallback = Option<unsafe extern "C" fn(u32, *mut Config, *mut c_void) -> u32>;
 
-struct StoredSuite {
+pub struct StoredSuite {
     result: SuiteResult,
+    children: Vec<(CString, CMeasurement)>,
     views: Vec<CResultV3>,
     documented_views: Vec<CResultV4>,
-    reasons: Vec<CString>,
 }
 
 impl StoredSuite {
-    fn new(result: SuiteResult, reasons: Vec<CString>) -> Self {
+    fn new(result: SuiteResult, children: Vec<(CString, CMeasurement)>) -> Self {
         let views: Vec<_> = result.results.iter().map(linked_result).collect();
         let documented_views = views
             .iter()
@@ -42,9 +42,21 @@ impl StoredSuite {
             .collect();
         Self {
             result,
+            children,
             views,
             documented_views,
-            reasons,
+        }
+    }
+
+    fn view<T>(&self, entries: &[T]) -> CSuiteResult<T> {
+        let equivalent = self.result.aggregated_scores.pi_equivalent;
+        CSuiteResult {
+            results: entries.as_ptr(),
+            result_count: entries.len() as u64,
+            aggregated_scores: CAggregatedScores {
+                pi_equivalent: equivalent.unwrap_or(0.0),
+                has_pi_equivalent: u32::from(equivalent.is_some()),
+            },
         }
     }
 }
@@ -53,22 +65,16 @@ impl StoredSuite {
 // Their backing vectors belong to this record and are published under the mutex.
 unsafe impl Send for StoredSuite {}
 
-pub struct SuiteHandle {
-    cancellation: Cancellation,
-    used: AtomicBool,
-    result: Mutex<Option<StoredSuite>>,
-}
+pub type SuiteHandle = RunHandle<StoredSuite>;
 
 #[no_mangle]
 pub extern "C" fn benchset_suite_create() -> *mut SuiteHandle {
-    catch_unwind(|| {
-        Box::into_raw(Box::new(SuiteHandle {
-            cancellation: Cancellation::default(),
-            used: AtomicBool::new(false),
-            result: Mutex::new(None),
-        }))
-    })
-    .unwrap_or(ptr::null_mut())
+    new_handle(None)
+}
+
+#[no_mangle]
+pub extern "C" fn benchset_suite_create_auto(target: AutoTarget) -> *mut SuiteHandle {
+    new_handle(Some(target))
 }
 
 /// Config.benchmark is ignored; all other config validation is shared with run.
@@ -169,7 +175,7 @@ fn execute_suite(
     if handle.used.swap(true, Ordering::AcqRel) {
         return Status::Failed as u32;
     }
-    let mut reasons = Vec::new();
+    let mut children = Vec::new();
     let mut configuration_aborted = false;
     let result = run_suite_with(|benchmark| {
         let config = match snapshot() {
@@ -183,11 +189,7 @@ fn execute_suite(
             }
             invalid => invalid,
         };
-        let current = Handle {
-            cancellation: handle.cancellation.clone(),
-            used: AtomicBool::new(false),
-            result: Mutex::new(None),
-        };
+        let current = Handle::new(handle.target, handle.cancellation.clone());
         execute(
             &current,
             Some(benchmark),
@@ -197,7 +199,7 @@ fn execute_suite(
         );
         let proceed = observe(benchmark, &current);
         let stored = current.result.into_inner().unwrap().unwrap();
-        reasons.push(stored.reason);
+        children.push((stored.reason, stored.measurement));
         Some((stored.result, proceed))
     });
     let status = if configuration_aborted {
@@ -209,7 +211,7 @@ fn execute_suite(
             .map_or(Status::Failed, |result| result.status) as u32
     };
     *handle.result.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(StoredSuite::new(result, reasons));
+        Some(StoredSuite::new(result, children));
     status
 }
 
@@ -226,7 +228,7 @@ pub unsafe extern "C" fn benchset_suite_result(
     out: *mut CSuiteResult,
     size: u32,
 ) -> i32 {
-    unsafe { copy_suite_view(handle, out, size, |stored| &stored.views) }
+    unsafe { copy_result_view(handle, out, size, |s| Some(s.view(&s.views))) }
 }
 
 #[no_mangle]
@@ -235,36 +237,11 @@ pub unsafe extern "C" fn benchset_suite_result_v2(
     out: *mut CSuiteResult<CResultV4>,
     size: u32,
 ) -> i32 {
-    unsafe { copy_suite_view(handle, out, size, |stored| &stored.documented_views) }
+    unsafe { copy_result_view(handle, out, size, |s| Some(s.view(&s.documented_views))) }
 }
 
-unsafe fn copy_suite_view<T>(
-    handle: *const SuiteHandle,
-    out: *mut CSuiteResult<T>,
-    size: u32,
-    entries: impl FnOnce(&StoredSuite) -> &[T],
-) -> i32 {
-    if handle.is_null() || out.is_null() || size as usize != std::mem::size_of::<CSuiteResult<T>>()
-    {
-        return 0;
-    }
-    let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stored) = stored.as_ref() else {
-        return 0;
-    };
-    let equivalent = stored.result.aggregated_scores.pi_equivalent;
-    let entries = entries(stored);
-    let value = CSuiteResult {
-        results: entries.as_ptr(),
-        result_count: entries.len() as u64,
-        aggregated_scores: CAggregatedScores {
-            pi_equivalent: equivalent.unwrap_or(0.0),
-            has_pi_equivalent: u32::from(equivalent.is_some()),
-        },
-    };
-    unsafe { out.write(value) };
-    1
+fn suite_entry<T>(entries: &[T], index: u64) -> Option<&T> {
+    usize::try_from(index).ok().and_then(|i| entries.get(i))
 }
 
 #[no_mangle]
@@ -274,20 +251,21 @@ pub unsafe extern "C" fn benchset_suite_result_at(
     out: *mut CResultV3,
     size: u32,
 ) -> i32 {
-    if handle.is_null() || out.is_null() || size as usize != std::mem::size_of::<CResultV3>() {
-        return 0;
+    unsafe { copy_result_view(handle, out, size, |s| suite_entry(&s.views, index).copied()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn benchset_suite_measurement_at(
+    handle: *const SuiteHandle,
+    index: u64,
+    out: *mut CMeasurement,
+    size: u32,
+) -> i32 {
+    unsafe {
+        copy_result_view(handle, out, size, |s| {
+            suite_entry(&s.children, index).map(|(_, measurement)| *measurement)
+        })
     }
-    let handle = unsafe { &*handle };
-    let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(result) = stored
-        .as_ref()
-        .and_then(|s| s.result.results.get(index as usize))
-    else {
-        return 0;
-    };
-    let value = linked_result(result);
-    unsafe { out.write(value) };
-    1
 }
 
 #[no_mangle]
@@ -330,8 +308,8 @@ pub unsafe extern "C" fn benchset_suite_reason(
     let stored = handle.result.lock().unwrap_or_else(|e| e.into_inner());
     stored
         .as_ref()
-        .and_then(|s| s.reasons.get(index as usize))
-        .map_or(ptr::null(), |reason| reason.as_ptr())
+        .and_then(|s| s.children.get(index as usize))
+        .map_or(ptr::null(), |(reason, _)| reason.as_ptr())
 }
 
 #[no_mangle]

@@ -320,6 +320,8 @@ impl Runtime for OneCpu {
     }
 }
 
+/// Force both workloads onto one CPU so the selected benchmark alone
+/// determines calibration. Read retained references during each callback.
 #[test]
 fn one_worker_multicore_keeps_its_denominator_and_metadata_is_readable_while_active() {
     let _serial = tests::TEST_LOCK.lock().unwrap();
@@ -335,10 +337,10 @@ fn one_worker_multicore_keeps_its_denominator_and_metadata_is_readable_while_act
         let mut read_concurrently = false;
         let result = run_with(
             benchmark,
-            Options {
+            RunOptions::Fixed(Options {
                 warmup: Duration::ZERO,
                 measurement: Duration::from_millis(40),
-            },
+            }),
             &Cancellation::default(),
             &mut |_| {
                 assert!(ACTIVE.load(Ordering::Acquire));

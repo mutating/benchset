@@ -1,12 +1,6 @@
+use super::tests::{summary, Suite};
 use super::*;
 use std::mem::{size_of, MaybeUninit};
-
-struct Suite(*mut SuiteHandle);
-impl Drop for Suite {
-    fn drop(&mut self) {
-        unsafe { benchset_suite_free(self.0) }
-    }
-}
 
 struct Events {
     suite: *mut SuiteHandle,
@@ -112,17 +106,9 @@ fn completed(
     result
 }
 
-unsafe fn summary(suite: *const SuiteHandle) -> CSuiteResult {
-    let mut result = MaybeUninit::uninit();
-    assert_eq!(
-        benchset_suite_result(suite, result.as_mut_ptr(), size_of::<CSuiteResult>() as u32),
-        1
-    );
-    result.assume_init()
-}
-
 /// Config callbacks run in catalog order between prior publication and later
 /// execution, using independent copies and preserving the Rust benchmark ID.
+/// Distinct durations expose a policy getter returning the wrong child's data.
 #[test]
 fn configured_windows_reach_each_child_without_mutating_the_original() {
     unsafe {
@@ -169,6 +155,10 @@ fn configured_windows_reach_each_child_without_mutating_the_original() {
         let result = summary(suite.0);
         assert_eq!(result.result_count, 2);
         assert_eq!(result.aggregated_scores.has_pi_equivalent, 1);
+        for (index, seconds) in [0.5, 1.0].into_iter().enumerate() {
+            let policy = suite.measurement_at(index as u64);
+            assert_eq!((policy.mode, policy.measurement_seconds), (0, seconds));
+        }
     }
 }
 

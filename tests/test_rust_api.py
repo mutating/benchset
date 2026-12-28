@@ -132,3 +132,39 @@ fn main() {
     assert!(benchmarks_docs()[workload.name()]["EN"].contains("one worker"));
 }
 ''')
+
+
+def test_measurement_policy_keeps_downstream_result_traits(
+    rust_library: Tuple[List[str], Dict[str, str], Path], tmp_path: Path,
+) -> None:
+    """Compile a client with its own measurement method to detect new method shadowing.
+
+    A pre-cancelled run avoids the time cost of a full benchmark. One generic
+    conversion reads either result type without erasing the automatic policy.
+    """
+    _run_consumer(rust_library, tmp_path, '''
+use benchset::{run, run_auto, AutoOptions, Benchmark, BenchmarkResult,
+               Cancellation, Measurement, MeasurementMode, Options};
+
+trait HostTiming {
+    fn measurement(&self) -> f64;
+}
+impl HostTiming for BenchmarkResult {
+    fn measurement(&self) -> f64 { self.elapsed_seconds }
+}
+fn policy<'a, R>(result: &'a R) -> Measurement where Measurement: From<&'a R> {
+    Measurement::from(result)
+}
+fn main() {
+    let token = Cancellation::default();
+    token.cancel();
+    let fixed = run(Benchmark::SingleCore, Options::default(), &token, |_| {});
+    let elapsed: f64 = fixed.measurement();
+    assert_eq!(elapsed, 0.0);
+    assert_eq!(policy(&fixed).mode, MeasurementMode::Fixed(60.0));
+    let automatic = run_auto(Benchmark::SingleCore, AutoOptions::default(), &token, |_| {});
+    assert_eq!(policy(&automatic).mode, MeasurementMode::Auto);
+    assert_eq!(policy(&automatic).confidence_percent, Some(95.0));
+    assert_eq!(automatic.result.elapsed_seconds, 0.0);
+}
+''')

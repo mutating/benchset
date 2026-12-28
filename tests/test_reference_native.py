@@ -147,7 +147,21 @@ def test_public_native_consumers(tmp_path: Path, source: str, message: str) -> N
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='ELF symbol lookup is specific to Linux')
 def test_suite_keeps_its_symbols_in_its_own_library_image(tmp_path: Path) -> None:
+    """Export conflicting names from a Linux client and check that auto defaults and suite calls stay in the library."""
     library = ROOT / 'benchset' / '_native' / 'libbenchset.so'
     result = compile_and_run_consumer(ROOT / 'tests/native/suite_symbols.c', ROOT / 'include', library, tmp_path,
                                       extra_link_args=('-Wl,--export-dynamic', '-ldl'))
     assert result.stdout.strip() == 'C suite uses its own library image'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='The probe uses the POSIX floating-point environment')
+def test_auto_validation_preserves_floating_point_environment(tmp_path: Path) -> None:
+    """Check FPU flags on rejected inputs and on reading a completed child or suite measurement.
+
+    Testing the exported functions matters because optimization can turn an
+    integer zero check into a floating comparison in just one call site. A
+    fractional deadline exposes conversions repeated by snapshot getters.
+    """
+    filename = 'libbenchset.dylib' if sys.platform == 'darwin' else 'libbenchset.so'
+    compile_and_run_consumer(ROOT / 'tests/native/auto_validation.c', ROOT / 'include',
+                             ROOT / 'benchset' / '_native' / filename, tmp_path, extra_link_args=('-lm',))

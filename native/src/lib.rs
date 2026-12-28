@@ -1,10 +1,15 @@
 //! Sustained CPU and memory benchmarks, available through Rust and a C ABI.
 include!("catalog.rs");
+mod auto;
 mod ffi;
 mod kernel;
 mod memory;
 mod reference;
 
+pub use auto::{
+    run_all_auto, run_auto, AutoOptions, AutoResult, AutoSuiteResult, AutoTarget, Measurement,
+    MeasurementMode,
+};
 pub use reference::{
     ReferenceBenchmarkResult, ReferenceMachine, ReferenceRun, PI_MEMORY_REFERENCE_RUN,
     PI_REFERENCE_MACHINE, PI_REFERENCE_RUN,
@@ -143,6 +148,20 @@ pub struct BenchmarkResult {
 
 impl BenchmarkResult {
     pub(crate) fn failed(benchmark: Benchmark, options: Options, reason: String) -> Self {
+        Self::failed_seconds(
+            benchmark,
+            options.warmup.as_secs_f64(),
+            options.measurement.as_secs_f64(),
+            reason,
+        )
+    }
+
+    fn failed_seconds(
+        benchmark: Benchmark,
+        warmup_seconds: f64,
+        measurement_seconds: f64,
+        reason: String,
+    ) -> Self {
         Self {
             benchmark,
             version: VERSION,
@@ -150,8 +169,8 @@ impl BenchmarkResult {
             reason,
             score: None,
             workers: 0,
-            warmup_seconds: options.warmup.as_secs_f64(),
-            measurement_seconds: options.measurement.as_secs_f64(),
+            warmup_seconds,
+            measurement_seconds,
             elapsed_seconds: 0.0,
             iterations: 0,
             checksum: 0,
@@ -207,7 +226,9 @@ fn finite(value: f64) -> bool {
 }
 
 fn zero(value: f64) -> bool {
-    value.to_bits() << 1 == 0
+    // Keep LLVM from folding this into a floating comparison. Such a
+    // comparison can flush a subnormal limit to zero or signal on a NaN.
+    std::hint::black_box(value.to_bits()) << 1 == 0
 }
 
 fn nonnegative(value: f64) -> bool {
@@ -339,11 +360,37 @@ struct Counters {
     checksum: AtomicU64,
 }
 
+impl Counters {
+    fn finish(&self, elapsed: Duration) {
+        self.finish_ns.store(
+            elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Publish a failed worker's time even if no other worker reached the end.
+struct WorkerGuard<'a> {
+    start: Instant,
+    counter: &'a Counters,
+    stop: &'a AtomicBool,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.counter
+                .finish(Instant::now().saturating_duration_since(self.start));
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Timing {
     start: Instant,
     warm_end: Instant,
-    end: Instant,
+    end: Option<Instant>,
 }
 
 impl Timing {
@@ -352,7 +399,7 @@ impl Timing {
     }
 
     fn sample_elapsed(self, now: Instant, last_elapsed: f64) -> Option<f64> {
-        if self.is_warmup(now) || now >= self.end {
+        if self.is_warmup(now) || self.end.is_some_and(|end| now >= end) {
             return None;
         }
         let elapsed = now.duration_since(self.warm_end).as_secs_f64();
@@ -411,7 +458,7 @@ fn measure_batches(
     last_completion
 }
 
-fn memory_observation(
+fn counter_observation(
     start: Instant,
     duration: Duration,
     before: Instant,
@@ -463,7 +510,23 @@ fn memory_poll(
     }
 }
 
-fn memory_window_elapsed(
+fn close_measured_window(
+    result: &mut BenchmarkResult,
+    start: Option<Instant>,
+    duration: Duration,
+    cancelled_at: Option<Instant>,
+) {
+    // Cancellation can beat the first batch or arrive while a CPU worker
+    // finishes warmup. Without measured work, only the request time counts.
+    let last_batch = if result.iterations == 0 {
+        0.0
+    } else {
+        result.elapsed_seconds
+    };
+    result.elapsed_seconds = window_elapsed(start, duration, cancelled_at, last_batch);
+}
+
+fn window_elapsed(
     start: Option<Instant>,
     duration: Duration,
     cancelled_at: Option<Instant>,
@@ -503,7 +566,7 @@ pub fn run(
 ) -> BenchmarkResult {
     run_with(
         benchmark,
-        options,
+        RunOptions::Fixed(options),
         cancellation,
         &mut on_progress,
         Arc::new(System),
@@ -568,18 +631,47 @@ fn batch(mut step: impl FnMut() -> u64) -> u64 {
     checksum
 }
 
+enum RunOptions {
+    Fixed(Options),
+    Auto(AutoOptions),
+}
+
 fn run_with(
     benchmark: Benchmark,
-    options: Options,
+    settings: RunOptions,
     cancellation: &Cancellation,
     on_progress: &mut dyn FnMut(Progress),
     runtime: Arc<dyn Runtime>,
 ) -> BenchmarkResult {
-    let mut result = BenchmarkResult::failed(benchmark, options, String::new());
-    if options.measurement.is_zero() {
-        result.reason = "measurement duration must be positive".into();
-        return result;
+    let (options, target, unlimited) = match settings {
+        RunOptions::Fixed(options) => (options, None, false),
+        RunOptions::Auto(auto) => (
+            auto.windows(),
+            Some(auto.target),
+            auto.max_measurement.is_none(),
+        ),
+    };
+    let mut requested = options;
+    if unlimited {
+        requested.measurement = Duration::ZERO;
     }
+    let error = if options.measurement.is_zero() {
+        Some("measurement duration must be positive")
+    } else {
+        target.and_then(AutoTarget::validation_error)
+    };
+    if let Some(reason) = error {
+        if target.is_none() {
+            return BenchmarkResult::failed(benchmark, requested, reason.into());
+        }
+        return BenchmarkResult::failed_seconds(
+            benchmark,
+            auto::diagnostic_seconds(requested.warmup),
+            auto::diagnostic_seconds(requested.measurement),
+            reason.into(),
+        );
+    }
+    let mut result = BenchmarkResult::failed(benchmark, requested, String::new());
     if ACTIVE
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -661,6 +753,11 @@ fn run_with(
                 let times = *timing.get().unwrap();
                 let mut checksum = 0;
                 let stopped = || worker_stop.load(Ordering::Relaxed) || token.is_cancelled();
+                let guard = |start| WorkerGuard {
+                    start,
+                    counter: &counter,
+                    stop: &worker_stop,
+                };
                 let elapsed = if memory {
                     let mut next_batch = || checksum = kernel.batch();
                     let start = if let Some(gate) = warmup_gate {
@@ -677,6 +774,7 @@ fn run_with(
                         Some(times.warm_end)
                     };
                     start.map_or(Duration::ZERO, |start| {
+                        let _guard = guard(start);
                         measure_batches(
                             start,
                             options.measurement,
@@ -687,9 +785,10 @@ fn run_with(
                         )
                     })
                 } else {
+                    let _guard = guard(times.warm_end);
                     loop {
                         let now = Instant::now();
-                        if stopped() || now >= times.end {
+                        if stopped() || times.end.is_some_and(|end| now >= end) {
                             break;
                         }
                         let warmup = times.is_warmup(now);
@@ -704,10 +803,7 @@ fn run_with(
                     }
                     Instant::now().saturating_duration_since(times.warm_end)
                 };
-                counter.finish_ns.store(
-                    elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
-                    Ordering::Relaxed,
-                );
+                counter.finish(elapsed);
                 counter.checksum.store(checksum, Ordering::Relaxed);
             }),
         );
@@ -735,7 +831,12 @@ fn run_with(
     }
     let start = Instant::now();
     let times = match start.checked_add(options.warmup).and_then(|warm_end| {
-        warm_end.checked_add(options.measurement).map(|end| Timing {
+        let end = if unlimited {
+            None
+        } else {
+            Some(warm_end.checked_add(options.measurement)?)
+        };
+        Some(Timing {
             start,
             warm_end,
             end,
@@ -753,7 +854,11 @@ fn run_with(
         .set(times)
         .expect("timing is initialized exactly once");
     release(&start_gate);
-    let total_seconds = options.warmup.as_secs_f64() + options.measurement.as_secs_f64();
+    let total_seconds = if unlimited {
+        f64::INFINITY
+    } else {
+        options.warmup.as_secs_f64() + options.measurement.as_secs_f64()
+    };
     let window_start = || match &warmup_gate {
         Some(gate) => gate.measurement_start.get().copied(),
         None => Some(times.warm_end),
@@ -763,6 +868,8 @@ fn run_with(
     let mut last_fraction = 0.0;
     let mut last_sample_elapsed = 0.0;
     let mut last_sample_iterations = 0;
+    let mut monitor = auto::Monitor::default();
+    let mut precision_stop = None;
     loop {
         let now = Instant::now();
         let measurement_start = window_start().filter(|&start| start <= now);
@@ -772,8 +879,8 @@ fn run_with(
             None => (Phase::Warmup, times.start, options.warmup),
         };
         let iterations = sum(&counters, warmup);
-        let observation = if memory {
-            memory_observation(phase_start, phase_duration, now, Instant::now())
+        let observation = if memory || target.is_some() {
+            counter_observation(phase_start, phase_duration, now, Instant::now())
                 .filter(|_| !cancellation.is_cancelled())
         } else {
             Some(now)
@@ -786,7 +893,7 @@ fn run_with(
                 (!warmup && memory_sample_is_full(last_sample_elapsed, phase_elapsed))
                     .then_some(phase_elapsed)
             } else {
-                times.sample_elapsed(now, last_sample_elapsed)
+                times.sample_elapsed(observed, last_sample_elapsed)
             };
             if let Some(elapsed) = sample_elapsed {
                 append_sample(
@@ -796,6 +903,13 @@ fn run_with(
                     &mut last_sample_elapsed,
                     &mut last_sample_iterations,
                 );
+                precision_stop = target
+                    .and_then(|t| monitor.observe(t, result.samples.last().unwrap(), iterations));
+                if precision_stop.is_some() {
+                    // Stop the workers before another (possibly slow) progress callback.
+                    // This is a normal completion and must not set the sticky cancellation token.
+                    break;
+                }
             }
             if last_phase != phase
                 || observed.duration_since(last_progress) >= Duration::from_millis(100)
@@ -803,7 +917,7 @@ fn run_with(
                 let elapsed = if memory {
                     memory_progress_seconds(times.start, measurement_start, observed, options)
                 } else {
-                    now.duration_since(times.start).as_secs_f64()
+                    observed.duration_since(times.start).as_secs_f64()
                 };
                 last_fraction = (elapsed / total_seconds).min(1.0);
                 on_progress(Progress {
@@ -811,29 +925,31 @@ fn run_with(
                     workers: count as u32,
                     fraction: last_fraction,
                     phase_elapsed_seconds: phase_elapsed.min(phase_duration.as_secs_f64()),
-                    phase_duration_seconds: phase_duration.as_secs_f64(),
+                    phase_duration_seconds: if warmup {
+                        phase_duration.as_secs_f64()
+                    } else {
+                        result.measurement_seconds
+                    },
                     iterations,
                 });
                 last_phase = phase;
                 last_progress = observed;
             }
         }
-        let (finished, abandoned, remaining) = if memory {
+        let (done, remaining) = if memory {
             let (remaining, abandoned) = memory_poll(
                 window_start,
                 || warmup && workers.handles.iter().any(JoinHandle::is_finished),
                 options.measurement,
                 Instant::now,
             );
-            (remaining.is_zero(), abandoned, remaining)
+            (remaining.is_zero() || abandoned, remaining)
+        } else if let Some(end) = times.end {
+            (now >= end, end.saturating_duration_since(Instant::now()))
         } else {
-            (
-                now >= times.end,
-                false,
-                times.end.saturating_duration_since(Instant::now()),
-            )
+            (false, POLL_INTERVAL)
         };
-        if cancellation.is_cancelled() || finished || abandoned {
+        if cancellation.is_cancelled() || done || stop.load(Ordering::Relaxed) {
             break;
         }
         thread::sleep(POLL_INTERVAL.min(remaining));
@@ -844,26 +960,17 @@ fn run_with(
         panicked |= handle.join().is_err();
     }
     collect_counters(&mut result, &counters);
-    let cancelled_at = if memory {
-        cancellation.requested_at()
-    } else {
-        None
-    };
-    if memory && !panicked {
-        result.elapsed_seconds = memory_window_elapsed(
+    let cancelled_at = cancellation.requested_at();
+    if (memory || target.is_some()) && !panicked && precision_stop.is_none() {
+        close_measured_window(
+            &mut result,
             window_start(),
             options.measurement,
             cancelled_at,
-            result.elapsed_seconds,
         );
     }
-    finish_samples(&mut result);
-    let cancelled = if memory {
-        cancelled_at.is_some()
-    } else {
-        cancellation.is_cancelled()
-    };
-    finish_result(&mut result, panicked, cancelled);
+    finish_window(&mut result, target.is_some(), precision_stop);
+    finish_result(&mut result, panicked, cancelled_at.is_some());
     on_progress(Progress {
         phase: match result.status {
             Status::Completed => Phase::Completed,
@@ -873,7 +980,7 @@ fn run_with(
         workers: count as u32,
         fraction: if result.status == Status::Completed {
             1.0
-        } else if memory {
+        } else if memory || target.is_some() {
             let elapsed = if result.elapsed_seconds > 0.0 {
                 options.warmup.as_secs_f64() + result.elapsed_seconds
             } else {
@@ -888,7 +995,7 @@ fn run_with(
             (Instant::now().duration_since(start).as_secs_f64() / total_seconds).min(1.0)
         },
         phase_elapsed_seconds: result.elapsed_seconds,
-        phase_duration_seconds: options.measurement.as_secs_f64(),
+        phase_duration_seconds: result.measurement_seconds,
         iterations: result.iterations,
     });
     result
@@ -947,13 +1054,20 @@ fn append_sample(
     *last_iterations = iterations;
 }
 
-fn finish_samples(result: &mut BenchmarkResult) {
+fn finish_window(result: &mut BenchmarkResult, auto: bool, accepted: Option<auto::AcceptedWindow>) {
+    if let Some(window) = accepted {
+        result.iterations = window.iterations;
+        result.elapsed_seconds = window.elapsed_seconds;
+        result.variation_percent = Some(window.variation_percent);
+        return;
+    }
+    let merge_short_tail = result.benchmark.is_memory() || auto;
     // A worker can finish between the coordinator's clock read and counter
     // snapshot during cancellation. Rebuild any tail extending past its actual
     // finish time, keeping samples consistent with the final measurement.
     while result.samples.last().is_some_and(|sample| {
         sample.elapsed_seconds >= result.elapsed_seconds
-            || (result.benchmark.is_memory()
+            || (merge_short_tail
                 && !memory_sample_is_full(sample.elapsed_seconds, result.elapsed_seconds))
     }) {
         result.samples.pop();
@@ -973,6 +1087,7 @@ fn finish_samples(result: &mut BenchmarkResult) {
 }
 
 fn finish_result(result: &mut BenchmarkResult, panicked: bool, cancelled: bool) {
+    let accepted_variation = result.variation_percent.take();
     if panicked {
         result.reason = "a benchmark worker panicked".into();
     } else if cancelled {
@@ -991,19 +1106,22 @@ fn finish_result(result: &mut BenchmarkResult, panicked: bool, cancelled: bool) 
         result.score = Some(score);
         result.pi_equivalent = Some(pi_equivalent(result.benchmark, score));
         if result.samples.len() >= 2 {
-            let variance = result
-                .samples
-                .iter()
-                .map(|sample| {
-                    sample.duration_seconds * (sample.iterations_per_second - rate).powi(2)
-                })
-                .sum::<f64>()
-                / result.elapsed_seconds;
-            let variation_percent = variance.sqrt() / rate * 100.0;
+            let variation_percent = accepted_variation.unwrap_or_else(|| {
+                let variance = rate_variance(&result.samples, rate, result.elapsed_seconds);
+                variance.sqrt() / rate * 100.0
+            });
             result.variation_percent = Some(variation_percent);
             result.unstable = variation_percent > 10.0;
         }
     }
+}
+
+fn rate_variance(samples: &[Sample], rate: f64, elapsed: f64) -> f64 {
+    samples
+        .iter()
+        .map(|sample| sample.duration_seconds * (sample.iterations_per_second - rate).powi(2))
+        .sum::<f64>()
+        / elapsed
 }
 
 fn pi_equivalent(benchmark: Benchmark, score: f64) -> f64 {

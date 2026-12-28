@@ -1,32 +1,91 @@
 """Python API with cancellation and a synchronized native-handle lifetime."""
 
 import signal
-from dataclasses import dataclass as _dataclass, replace
+from dataclasses import dataclass as _dataclass
+from inspect import BoundArguments, Parameter, Signature
 from threading import RLock, current_thread, main_thread
 from types import FrameType
-from typing import Callable, Optional, Tuple, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple, TypeVar, Union, cast
 
-from benchset._metadata import BENCHMARK_NAMES, MEMORY_BENCHMARK_IDS, _result_name
+from benchset._metadata import (
+    BENCHMARK_NAMES,
+    MEMORY_BENCHMARK_IDS,
+    _result_name,
+)
 from benchset._native import (
     Native,
+    _Auto,
     _BenchmarkExecutionError,
+    _failed_result,
     _HostComparisonError,
     _raise_original,
     _SuiteConfigurationError,
 )
 from benchset.models import (
     BENCHMARKS,
+    DEFAULT_AUTO_MAX_SECONDS,
+    DEFAULT_CONFIDENCE_PERCENT,
+    DEFAULT_MAX_DEVIATION_PERCENT,
     DEFAULT_MEASUREMENT_SECONDS,
     DEFAULT_WARMUP_SECONDS,
     AggregatedScores,
     BenchmarkResult,
+    MeasurementMode,
     Progress,
     SuiteResult,
-    _score_metadata,
+    _is_auto,
     _with_docs,
 )
 
 _HostValue = TypeVar('_HostValue')
+
+
+# A distinct ordinary float keeps raw configuration templates serializable.
+# Identity distinguishes an omitted warmup from an explicit 120, including
+# the public constant. Previously imported functions can outlive a reload.
+if '_WARMUP' not in globals():  # type: ignore[misc]  # Module globals are heterogeneous.
+    _WARMUP = float(str(DEFAULT_WARMUP_SECONDS))
+
+
+class _RunArguments(BoundArguments):
+    def apply_defaults(self) -> None:
+        """Resolve omitted warmup before a wrapper serializes the bound call."""
+        super().apply_defaults()
+        arguments: Dict[str, object] = self.arguments
+        if arguments.get('warmup_seconds') is _WARMUP:
+            arguments['warmup_seconds'] = 0.0 if _is_auto(arguments.get('measurement_seconds')) else DEFAULT_WARMUP_SECONDS
+
+
+class _RunSignature(Signature):
+    _bound_arguments_cls = cast(type, _RunArguments)
+
+    def __reduce__(self) -> Tuple[object, ...]:
+        # A float loses its identity in transit. Preserve omission only for
+        # the original default, never for an explicit functools.partial.
+        reduction = cast(Tuple[object, ...], super().__reduce__())
+        warmup = self.parameters.get('warmup_seconds')
+        if warmup is not None and cast(object, warmup.default) is _WARMUP:
+            return (_restore_run_signature, *reduction[1:])
+        return reduction
+
+
+def _restore_run_signature(parameters: Tuple[Parameter, ...]) -> _RunSignature:
+    return _RunSignature([p.replace(default=_WARMUP) if p.name == 'warmup_seconds' else p for p in parameters])
+
+
+def _target(
+    measurement: MeasurementMode, limit: Optional[float], deviation: Optional[float], confidence: Optional[float],
+) -> Optional[_Auto]:
+    if _is_auto(measurement):
+        return _Auto(
+            None if limit is None else float(limit),
+            DEFAULT_MAX_DEVIATION_PERCENT if deviation is None else float(deviation),
+            DEFAULT_CONFIDENCE_PERCENT if confidence is None else float(confidence),
+        )
+    # JSON and validating wrappers may forward the numeric default explicitly.
+    if limit != DEFAULT_AUTO_MAX_SECONDS or deviation is not None or confidence is not None:
+        raise ValueError("automatic measurement settings require measurement_seconds='auto'")
+    return None
 
 
 @_dataclass(eq=False)
@@ -69,37 +128,48 @@ class BenchmarkRunner:
                     native.free(handle, True) if self._suite else native.free(handle)
                 self._active = None
 
-    def run(
+    def run(  # noqa: PLR0913
         self,
         benchmark: str,
         *,
-        warmup_seconds: float = DEFAULT_WARMUP_SECONDS,
-        measurement_seconds: float = DEFAULT_MEASUREMENT_SECONDS,
+        warmup_seconds: float = _WARMUP,
+        measurement_seconds: MeasurementMode = DEFAULT_MEASUREMENT_SECONDS,
+        max_deviation_percent: Optional[float] = None,
+        confidence_percent: Optional[float] = None,
+        max_measurement_seconds: Optional[float] = DEFAULT_AUTO_MAX_SECONDS,
         on_progress: Optional[Callable[[Progress], None]] = None,
     ) -> BenchmarkResult:
         try:
-            return cast(BenchmarkResult, self._run(benchmark, warmup_seconds, measurement_seconds, on_progress))
+            auto = _target(measurement_seconds, max_measurement_seconds, max_deviation_percent, confidence_percent)
+            return cast(BenchmarkResult, self._run(benchmark, warmup_seconds, measurement_seconds, on_progress, auto=auto))
         except _HostComparisonError as error:
             _raise_original(error.error)
 
     def _run_all(
-        self, warmup_seconds: float, measurement_seconds: float,
+        self, warmup_seconds: float, measurement_seconds: MeasurementMode,
         on_progress: Optional[Callable[[Progress], None]],
         on_result: Optional[Callable[[BenchmarkResult], bool]] = None,
+        *, auto: Optional[_Auto] = None,
     ) -> SuiteResult:
         try:
             return cast(SuiteResult, self._run(BENCHMARKS[0], warmup_seconds, measurement_seconds,
-                                              on_progress, on_result, suite=True))
+                                              on_progress, on_result, suite=True, auto=auto))
         except (_SuiteConfigurationError, _HostComparisonError) as error:
             # _run has released its native handle and restored signal handling.
             _raise_original(error.error)
 
     def _run(  # noqa: PLR0913, PLR0915 — One lifetime owner for both execution modes and signal cleanup.
-        self, benchmark: str, warmup_seconds: float, measurement_seconds: float,
+        self, benchmark: str, warmup_seconds: float, measurement_seconds: MeasurementMode,
         on_progress: Optional[Callable[[Progress], None]],
         on_result: Optional[Callable[[BenchmarkResult], bool]] = None,
-        *, suite: bool = False,
+        *, suite: bool = False, auto: Optional[_Auto] = None,
     ) -> Union[BenchmarkResult, SuiteResult]:
+        if warmup_seconds is _WARMUP:
+            # A rejected request can return this value directly to a caller
+            # who then explicitly reuses it in another measurement mode.
+            warmup_seconds = DEFAULT_WARMUP_SECONDS if auto is None else 0.0
+        if auto is not None:
+            measurement_seconds = auto.limit
         raw_windows = (warmup_seconds, measurement_seconds)
         warmup_seconds = float(warmup_seconds)
         measurement_seconds = float(measurement_seconds)
@@ -108,20 +178,14 @@ class BenchmarkRunner:
         name = benchmark
         result_name = name
         benchmark_rejected = False
-        failure = BenchmarkResult(
-            benchmark=name,
-            warmup_seconds=warmup_seconds,
-            measurement_seconds=measurement_seconds,
-        )
         native: Optional[Native] = None
         handle: Optional[int] = None
         interrupted = False
         host_failed = False
         owner = _RunState()
 
-        def failed(reason: str) -> Union[BenchmarkResult, SuiteResult]:
-            unit, reference_run = _score_metadata(result_name)
-            result = replace(failure, benchmark=result_name, reason=reason, unit=unit, reference_run=reference_run)
+        def failed(reason: str, elapsed: float = 0.0) -> Union[BenchmarkResult, SuiteResult]:
+            result = _failed_result(result_name, reason, warmup_seconds, measurement_seconds, auto, elapsed)
             _with_docs(result, known_workload=not benchmark_rejected)
             if suite and on_result is not None:
                 on_result(result)
@@ -179,7 +243,10 @@ class BenchmarkRunner:
                         self._active = owner
                         # Reentrant signals before the claim may finish another mode.
                         self._suite = suite
-                native = active_native if busy and active_native is not None else Native()
+                if busy and active_native is not None and auto is active_native._auto:
+                    native = active_native
+                else:
+                    native = Native(auto) if auto else Native()
                 if self._on_native is not None:
                     self._on_native(native)
                 with self._lock:
@@ -188,11 +255,14 @@ class BenchmarkRunner:
                         self._active = None
                 benchmark_id, reason = caller_operation(
                     lambda: native.validate_benchmark(
-                        name, warmup_seconds, measurement_seconds, wrap_host=type(name) is not str,
+                        name, warmup_seconds, DEFAULT_AUTO_MAX_SECONDS if auto else measurement_seconds,
+                        wrap_host=type(name) is not str,
                     ),
                 )
                 benchmark_rejected = benchmark_id not in BENCHMARK_NAMES
                 result_name = _result_name(name, benchmark_id)
+                if reason is None and auto is not None:
+                    reason = native.auto_error(auto)
                 if reason is not None:
                     return failed(reason)
                 acquire_signals()
@@ -221,6 +291,7 @@ class BenchmarkRunner:
                 host_failed = False
                 if type(error) is _BenchmarkExecutionError:
                     result_name = error.benchmark
+                    return failed(str(error), error.elapsed)
                 return failed(str(error))
             finally:
                 # Stop signal-driven cancellation before freeing this call's
@@ -236,26 +307,55 @@ class BenchmarkRunner:
                 raise KeyboardInterrupt
 
 
-def run(
+def run(  # noqa: PLR0913
     benchmark: str,
     *,
-    warmup_seconds: float = DEFAULT_WARMUP_SECONDS,
-    measurement_seconds: float = DEFAULT_MEASUREMENT_SECONDS,
+    warmup_seconds: float = _WARMUP,
+    measurement_seconds: MeasurementMode = DEFAULT_MEASUREMENT_SECONDS,
+    max_deviation_percent: Optional[float] = None,
+    confidence_percent: Optional[float] = None,
+    max_measurement_seconds: Optional[float] = DEFAULT_AUTO_MAX_SECONDS,
     on_progress: Optional[Callable[[Progress], None]] = None,
 ) -> BenchmarkResult:
+    """Use measurement_seconds='auto' for a precision target and an optional time limit."""
     return BenchmarkRunner().run(
         benchmark,
         warmup_seconds=warmup_seconds,
         measurement_seconds=measurement_seconds,
+        max_deviation_percent=max_deviation_percent,
+        confidence_percent=confidence_percent,
+        max_measurement_seconds=max_measurement_seconds,
         on_progress=on_progress,
     )
 
 
-def run_all(
+def run_all(  # noqa: PLR0913
     *,
-    warmup_seconds: float = DEFAULT_WARMUP_SECONDS,
-    measurement_seconds: float = DEFAULT_MEASUREMENT_SECONDS,
+    warmup_seconds: float = _WARMUP,
+    measurement_seconds: MeasurementMode = DEFAULT_MEASUREMENT_SECONDS,
+    max_deviation_percent: Optional[float] = None,
+    confidence_percent: Optional[float] = None,
+    max_measurement_seconds: Optional[float] = DEFAULT_AUTO_MAX_SECONDS,
     on_progress: Optional[Callable[[Progress], None]] = None,
 ) -> SuiteResult:
     """Run single_core then multi_core; stop after failure or cancellation."""
-    return BenchmarkRunner()._run_all(warmup_seconds, measurement_seconds, on_progress)
+    auto = _target(measurement_seconds, max_measurement_seconds, max_deviation_percent, confidence_percent)
+    if auto is None:
+        return BenchmarkRunner()._run_all(warmup_seconds, measurement_seconds, on_progress)
+    return BenchmarkRunner()._run_all(warmup_seconds, measurement_seconds, on_progress, auto=auto)
+
+
+if not TYPE_CHECKING:  # pragma: no branch - runtime method metadata
+    class _EntryAttributes(dict):
+        """Keep the entry point's signature local when functools.wraps copies its attributes."""
+
+        def __iter__(self):
+            return (name for name in super().__iter__() if name != '__signature__')
+
+        def keys(self):
+            return tuple(self)
+
+    # inspect follows __wrapped__ by default. Keeping the signature on
+    # its owner also lets follow_wrapped=False see a wrapper's own options.
+    for _entry in (run, run_all, BenchmarkRunner.run):
+        _entry.__dict__ = _EntryAttributes(vars(_entry), __signature__=_RunSignature.from_callable(_entry))

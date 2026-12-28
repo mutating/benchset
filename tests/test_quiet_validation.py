@@ -9,7 +9,7 @@ import struct
 import subprocess
 import sys
 from contextlib import contextmanager
-from typing import Any, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple
 
 import pytest
 
@@ -456,3 +456,29 @@ def test_public_rust_runtime_aggregate_rejects_nonfinite_values_without_flags(
     completed = subprocess.run([str(executable), *(format(bits, 'x') for bits in (*_BITS, 0xbfd0000000000000))],
                                capture_output=True, text=True, check=False, timeout=30)
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize('field', ['max_deviation_percent', 'confidence_percent', 'max_measurement_seconds'])
+@pytest.mark.parametrize('suite', [False, True])
+def test_auto_validation_preserves_the_callers_fpu_flags(
+    quiet_environment: Any, field: str, suite: bool,
+) -> None:
+    """Reject signaling NaNs quietly in every automatic option on both public paths.
+
+    Seed a divide-by-zero flag and inspect the hardware flags immediately after
+    validation. Even formatting a signaling NaN can change them. Check its raw
+    bits outside that window to rule out silently replacing the caller's value.
+    """
+    for bits in (0x7ff0000000000001, 0xfff0000000000001):
+        options: Dict[str, Any] = {field: number(bits)}
+        runner = BenchmarkRunner()
+        with quiet_flags(quiet_environment, True) as initial:
+            outcome = (run_all(measurement_seconds='auto', **options) if suite else
+                       runner.run('single_core', measurement_seconds='auto', **options))
+            flags = quiet_environment.flags()
+        assert flags == initial
+        result = outcome.results[0] if isinstance(outcome, SuiteResult) else outcome
+        assert result.status == 'failed'
+        assert field in (result.reason or '')
+        actual = result.measurement_seconds if field == 'max_measurement_seconds' else getattr(result, field)
+        assert struct.unpack('=Q', struct.pack('=d', actual))[0] == bits
